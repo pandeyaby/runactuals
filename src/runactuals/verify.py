@@ -35,6 +35,8 @@ def verify_runs(store: Store, config: dict, recheck: bool = False, **adapter_kwa
             if prev and prev["status"] in FINAL and not recheck:
                 continue
             ev = adapter.check(run)
+            if ev is None:  # adapter has nothing to check for this run
+                continue
             store.add_evidence(run.trace_id, ev.adapter, ev.status, ev.summary, ev.url, ev.details)
             recorded.append({"trace_id": run.trace_id, "agent": run.agent, "status": ev.status,
                              "summary": ev.summary})

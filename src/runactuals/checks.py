@@ -92,6 +92,35 @@ def cost_summary(runs: list[Run], outcomes: dict[str, Outcome]) -> CostSummary:
         unverified_usd=round(total - verified_usd, 6))
 
 
+COST_CLAIM_KIND = "cost"
+COST_CLAIM_USD = "runactuals.claim.usd"
+
+
+def cost_claim_warnings(run: Run, rel_tol: float = 0.25, abs_tol: float = 0.0001) -> list[dict]:
+    """Compare a cost the agent reported (a ``cost`` claim) with the cost actually recorded.
+
+    Recorded cost comes from the run's own spans (proxy price-table cost plus recorded
+    spend). Runs with nothing recorded are skipped: there is nothing to check against."""
+    recorded = run_cost(run)
+    if recorded <= 0:
+        return []
+    out = []
+    for s in run.claims:
+        a = s["attributes"]
+        if a.get(c.RA_CLAIM_KIND) != COST_CLAIM_KIND or a.get(COST_CLAIM_USD) is None:
+            continue
+        try:
+            claimed = float(a[COST_CLAIM_USD])
+        except (TypeError, ValueError):
+            continue
+        diff = claimed - recorded
+        if abs(diff) > max(abs_tol, rel_tol * recorded):
+            out.append({"kind": "cost_claim_mismatch", "count": 1,
+                        "message": (f"claimed ${claimed:.4f} but recorded ${recorded:.4f} "
+                                    f"({'under' if diff < 0 else 'over'}-reported by ${abs(diff):.4f})")})
+    return out
+
+
 # ------------------------------------------------------------ 3. loops and drift
 
 def _tool_key(span: dict) -> tuple:
@@ -204,7 +233,7 @@ class Report:
 def build_report(spans: list[dict], evidence: dict[str, dict]) -> Report:
     runs = group_runs(spans)
     outcomes = {r.trace_id: outcome(r, evidence.get(r.trace_id)) for r in runs}
-    warnings = {r.trace_id: loop_warnings(r) for r in runs}
+    warnings = {r.trace_id: loop_warnings(r) + cost_claim_warnings(r) for r in runs}
     for tid, ws in drift_warnings(runs).items():
         warnings.setdefault(tid, []).extend(ws)
     return Report(runs=runs, outcomes=outcomes, warnings=warnings,

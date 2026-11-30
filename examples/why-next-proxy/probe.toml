@@ -1,0 +1,34 @@
+# Evidence for the Nov 29 real-traffic probe. These agents do not normally push commits,
+# so only runs that claim a commit are checked (claims_only).
+[[agents]]
+name = "guide-eval"
+[agents.evidence]
+adapter = "github_commit_ci"
+repo = "pandeyaby/why-next"
+branch = "main"
+workflows = ["validate"]
+grace_minutes = 0
+auth = "gh"
+claims_only = true
+
+[[agents]]
+name = "guide-eval-smoke"
+[agents.evidence]
+adapter = "github_commit_ci"
+repo = "pandeyaby/why-next"
+branch = "main"
+workflows = ["validate"]
+grace_minutes = 0
+auth = "gh"
+claims_only = true
+
+[[agents]]
+name = "kb-vectors"
+[agents.evidence]
+adapter = "github_commit_ci"
+repo = "pandeyaby/why-next"
+branch = "main"
+workflows = ["validate"]
+grace_minutes = 0
+auth = "gh"
+claims_only = true
