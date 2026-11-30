@@ -55,7 +55,7 @@ def render_index(report: Report) -> str:
         (len(report.false_failures), "marked failed, actually shipped"),
         (len(report.false_successes), "marked succeeded, evidence says no"),
         (_usd(c.cost_per_verified_outcome), f"cost per verified outcome (vs {_usd(c.cost_per_claimed_success)} per claimed)"),
-        (loops, "runs with loop or drift warnings"),
+        (loops, "runs with loop, drift or cost-claim warnings"),
         (flagged, "sensitive actions with no approval"),
     ]
     html = ['<div class=cards>'] + [f"<div class=card><b>{escape(str(v))}</b><span>{escape(k)}</span></div>"

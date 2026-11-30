@@ -66,7 +66,8 @@ class GitHubCommitCI:
     def __init__(self, repo: str, branch: str, message_regex: str | None = None,
                  workflows: list[str] | None = None, grace_minutes: float = 30,
                  api: str = "https://api.github.com", token_env: str = "GITHUB_TOKEN",
-                 auth: str = "token", fetch: Fetch | None = None, now: Callable[[], float] = time.time):
+                 auth: str = "token", fetch: Fetch | None = None, now: Callable[[], float] = time.time,
+                 claims_only: bool = False):
         self.repo, self.branch = repo, branch
         self.message_re = re.compile(message_regex) if message_regex else None
         self.workflows = set(workflows or [])
@@ -75,6 +76,9 @@ class GitHubCommitCI:
             fetch = gh_cli_fetch(api) if auth == "gh" else default_fetch(api, token_env)
         self.fetch = fetch
         self.now = now
+        # For agents whose normal output is not a commit (evals, indexers): only check runs
+        # that claim one, instead of refuting every run with no commit in its window.
+        self.claims_only = claims_only
 
     # -- helpers
     def _claimed_sha(self, run) -> str | None:
@@ -128,7 +132,9 @@ class GitHubCommitCI:
         return sha, []
 
     # -- the check
-    def check(self, run) -> Evidence:
+    def check(self, run) -> Evidence | None:
+        if self.claims_only and not self._claimed_sha(run):
+            return None
         try:
             return self._check(run)
         except (urllib.error.URLError, OSError, ValueError) as exc:

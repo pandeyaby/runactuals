@@ -16,11 +16,13 @@ through the documented path prefixes (plus a few unambiguous implicit paths).
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import logging
 import re
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 from urllib.parse import urlparse
@@ -47,6 +49,63 @@ HOP_BY_HOP = frozenset({
 _GEMINI_MODEL = re.compile(r"/models/([^/:?]+)")
 MAX_BODY = 32 * 1024 * 1024
 PREVIEW_LIMIT = 8192
+
+
+DECODABLE_ENCODINGS = ("gzip", "deflate", "identity")
+
+
+def decode_body(body: bytes, headers: dict[str, str]) -> bytes | None:
+    """Undo Content-Encoding so usage can be parsed. Returns None if it can't be decoded.
+
+    Real clients (Node fetch, httpx, requests, the OpenAI/Google SDKs) ask for gzip, so
+    provider responses are usually compressed. The client still gets the original bytes."""
+    enc = next((v for k, v in headers.items() if k.lower() == "content-encoding"), "")
+    encs = [e.strip().lower() for e in enc.split(",") if e.strip() and e.strip().lower() != "identity"]
+    data = body or b""
+    try:
+        for e in reversed(encs):
+            if e in ("gzip", "x-gzip"):
+                data = gzip.decompress(data)
+            elif e == "deflate":
+                try:
+                    data = zlib.decompress(data)
+                except zlib.error:
+                    data = zlib.decompress(data, -zlib.MAX_WBITS)
+            else:
+                return None
+    except (OSError, EOFError, zlib.error):
+        return None
+    return data
+
+
+def accept_encoding_for_upstream(value: str | None) -> str:
+    """Keep only encodings the recorder can decode (stdlib has no brotli or zstd)."""
+    if not value:
+        return "identity"
+    keep = []
+    for part in value.split(","):
+        token = part.split(";", 1)[0].strip().lower()
+        if token in DECODABLE_ENCODINGS or token == "x-gzip":
+            keep.append(part.strip())
+    return ", ".join(keep) or "identity"
+
+
+def request_text_chars(req: dict) -> int:
+    """Characters of input text in an embeddings request (Gemini or OpenAI shape)."""
+    def parts_chars(content) -> int:
+        if not isinstance(content, dict):
+            return 0
+        return sum(len(p.get("text") or "") for p in content.get("parts") or [] if isinstance(p, dict))
+    n = parts_chars(req.get("content"))
+    for r in req.get("requests") or []:
+        if isinstance(r, dict):
+            n += parts_chars(r.get("content"))
+    inp = req.get("input")
+    if isinstance(inp, str):
+        n += len(inp)
+    elif isinstance(inp, list):
+        n += sum(len(x) for x in inp if isinstance(x, str))
+    return n
 
 
 def _json(body: bytes | str | None) -> dict | None:
@@ -120,7 +179,9 @@ def _usage_from_mapping(u: dict | None) -> tuple[int, int]:
            or u.get("prompt_token_count") or 0)
     out = (u.get("completion_tokens") or u.get("output_tokens") or u.get("candidatesTokenCount")
            or u.get("candidates_token_count") or 0)
-    return int(inp or 0), int(out or 0)
+    # Gemini reports thinking separately from candidates, but bills it as output.
+    thoughts = u.get("thoughtsTokenCount") or u.get("thoughts_token_count") or 0
+    return int(inp or 0), int(out or 0) + int(thoughts or 0)
 
 
 def extract_usage(payloads: list[dict]) -> tuple[int, int, str | None, str | None]:
@@ -225,6 +286,8 @@ def _forward_headers(headers: dict[str, str], host: str) -> dict[str, str]:
     for k, v in headers.items():
         if k.lower() in HOP_BY_HOP:
             continue
+        if k.lower() == "accept-encoding":
+            v = accept_encoding_for_upstream(v)
         out[k] = v
     out["Host"] = host
     return out
@@ -255,17 +318,28 @@ def build_spans(provider: str, method: str, path: str, request_headers: dict[str
                 response_body: bytes, start_ns: int, end_ns: int,
                 default_agent: str, resource: dict | None = None) -> list[dict]:
     req = _json(request_body) or {}
-    payloads = _iter_json_dicts(response_body)
+    decoded = decode_body(response_body, response_headers)
+    payloads = _iter_json_dicts(decoded) if decoded is not None else []
     inp, out, resp_model, finish = extract_usage(payloads)
     model = (req.get("model") or resp_model or model_from_path(path) or "")
     if isinstance(model, str) and model.startswith("models/"):
         model = model.split("/", 1)[-1]
     operation = operation_for(path)
-    usd = cost_usd(model, inp, out)
     error = None if 200 <= status < 400 else f"HTTP {status}"
-    if not error and response_body:
+    estimated = False
+    if (not inp and not out and not error and operation == "embeddings"
+            and decoded is not None and payloads):
+        # Gemini embedContent / batchEmbedContents return no usageMetadata. Estimate input
+        # tokens at 4 chars/token and say so, rather than recording the call as free.
+        chars = request_text_chars(req)
+        if chars:
+            inp, estimated = max(1, round(chars / 4)), True
+    usd = cost_usd(model, inp, out)
+    if usd == 0 and not inp and not out:
+        usd = None  # no usage seen: unknown, not free
+    if not error and decoded:
         # Gemini and others may return 200 with an error object.
-        first = payloads[0] if payloads else _json(response_body)
+        first = payloads[0] if payloads else _json(decoded)
         if isinstance(first, dict) and isinstance(first.get("error"), dict):
             err = first["error"]
             error = str(err.get("message") or err.get("status") or "upstream error")
@@ -283,14 +357,18 @@ def build_spans(provider: str, method: str, path: str, request_headers: dict[str
         attrs[c.GEN_AI_INPUT_TOKENS] = inp
     if out:
         attrs[c.GEN_AI_OUTPUT_TOKENS] = out
+    if estimated:
+        attrs["runactuals.usage.estimated"] = "chars/4"
+    if decoded is None:
+        attrs["runactuals.usage.undecodable_encoding"] = True
     if usd is not None:
         attrs[c.RA_COST_USD] = usd
-    elif model:
-        attrs["runactuals.cost.unknown_model"] = True
+    elif model and not error:
+        attrs["runactuals.cost.unknown_model" if (inp or out) else "runactuals.cost.no_usage"] = True
     if finish:
         attrs[c.GEN_AI_FINISH_REASONS] = finish
     preview_req = redact_body(request_body, PREVIEW_LIMIT)
-    preview_resp = redact_body(response_body, PREVIEW_LIMIT)
+    preview_resp = redact_body(decoded if decoded is not None else b"", PREVIEW_LIMIT)
     if preview_req:
         attrs["runactuals.proxy.request_preview"] = preview_req
     if preview_resp:
@@ -403,7 +481,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             if provider == "mcp":
                 spans = record_mcp_http(
-                    method, up_path, headers, body, status, resp_headers, resp_body,
+                    method, up_path, headers, body, status, resp_headers,
+                    decode_body(resp_body, resp_headers) or b"",
                     start_ns, end_ns, self.server.agent)
             else:
                 spans = build_spans(

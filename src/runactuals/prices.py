@@ -1,6 +1,8 @@
 """USD cost from a model price table.
 
-Prices are list rates in USD per 1 million tokens, last reviewed 2026-11-20.
+Prices are list rates in USD per 1 million tokens, last reviewed 2026-11-29
+(Gemini rows checked against https://ai.google.dev/gemini-api/docs/pricing, paid tier,
+standard, text input, prompts up to 200k tokens).
 They will go stale; override with a JSON file at ``RUNACTUALS_PRICES`` or
 pass a mapping to ``cost_usd``. Unknown models leave cost unset.
 """
@@ -52,6 +54,9 @@ PRICES: dict[str, dict[str, float]] = {
     "gemini-2.5-pro": {"input": 1.25, "output": 10.00},
     "gemini-3-flash": {"input": 0.50, "output": 3.00},
     "gemini-3-pro": {"input": 2.00, "output": 12.00},
+    "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50},
+    "gemini-3.1-pro": {"input": 2.00, "output": 12.00},
+    "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
     "gemini-embedding": {"input": 0.15, "output": 0.0},
     "text-embedding-004": {"input": 0.00, "output": 0.0},
     "text-embedding-005": {"input": 0.00, "output": 0.0},

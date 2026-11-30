@@ -9,7 +9,7 @@ run it answers four questions:
 | | Question | How RunActuals answers it |
 |---|---|---|
 | 1 | **Did the run really succeed?** | Compares the claimed status with evidence from the outside world (a commit on the branch, a green CI run). It catches *false failures*, where a run was marked failed but actually shipped, and *false successes*, where a run says it's done but the evidence says otherwise. |
-| 2 | **What did each result cost?** | Reports cost per **verified** outcome, not tokens per call. That's model cost plus recorded spend, divided by outcomes that were actually verified. |
+| 2 | **What did each result cost?** | Reports cost per **verified** outcome, not tokens per call. That's model cost plus recorded spend, divided by outcomes that were actually verified. If the agent reports a cost (a `cost` claim), it's compared with what was recorded. |
 | 3 | **Is it stuck or drifting?** | Flags repeated identical tool calls, retry storms, tool storms, and quality that keeps dropping across scheduled runs. |
 | 4 | **What did it touch?** | Keeps an audit timeline of approvals, sends, writes, posts, deletes, and spend. Any sensitive action with no approval reference gets flagged. |
 
@@ -135,7 +135,9 @@ reads `GITHUB_TOKEN` from the environment for private repos. Results:
 GitHub Actions runs only on the pushed head, not on every commit in a push. So the
 CI verdict comes from the newest commit in the run's window, at or after the matched
 commit, that has a workflow run. That's the run's final state. Set `auth = "gh"` to
-use the GitHub CLI's login instead of a `GITHUB_TOKEN`.
+use the GitHub CLI's login instead of a `GITHUB_TOKEN`. For agents whose normal output
+isn't a commit (evals, indexers), set `claims_only = true`: only runs that claim a commit
+are checked, instead of every run without one being refuted.
 
 ```bash
 runactuals --db runactuals.db verify --config examples/lesson-builder.toml
@@ -226,6 +228,32 @@ span joins that run. Otherwise the proxy opens a new run. Set
 are fully buffered so usage on the final chunk can be recorded; the client
 still receives the complete stream.
 
+Usage details that matter on real traffic:
+
+- Compressed responses are decoded for recording only; the client gets the
+  original bytes. The proxy asks upstream only for encodings it can decode
+  (gzip, deflate), so brotli/zstd are dropped from `Accept-Encoding`.
+- Gemini thinking tokens (`thoughtsTokenCount`) are counted as output, since
+  they're billed as output.
+- Gemini `embedContent` / `batchEmbedContents` responses carry no usage. Those
+  spans get an input-token estimate of 4 characters per token, marked
+  `runactuals.usage.estimated = "chars/4"`, instead of being recorded as free.
+  On real lesson text this ran 5–10% above Gemini's own `countTokens`.
+- A call with no usage at all gets `runactuals.cost.no_usage`, not $0.
+
+### Cost claims
+
+If an agent reports what a run cost, record it as a claim and RunActuals checks
+it against the recorded cost (proxy price-table cost plus recorded spend):
+
+```python
+run.claim("cost", summary="builder's estimate", usd=0.015)
+```
+
+A claim off by more than 25% (and more than $0.0001) adds a
+`cost_claim_mismatch` warning, e.g. `claimed $0.0150 but recorded $0.0078
+(over-reported by $0.0072)`. Runs with nothing recorded aren't judged.
+
 Cost rates go stale. Override them with a JSON file:
 
 ```bash
@@ -259,6 +287,19 @@ dashboard with token counts and price-table cost, so reports no longer need a
 per-run Gemini estimate. To attach those calls to the builder's own run,
 propagate a `traceparent` header from the SDK span, or set
 `x-runactuals-trace-id` and `x-runactuals-agent: lesson-builder`.
+
+Scripts that call `fetch` with a hard-coded Gemini URL (as the Why Next? Guide
+eval and vector builder do) can be routed without code changes using
+[`examples/why-next-proxy/gemini-preload.mjs`](examples/why-next-proxy/gemini-preload.mjs):
+
+```bash
+RA_TRACEPARENT=00-<trace>-<span>-01 RA_AGENT=guide-eval \
+  node --import ./examples/why-next-proxy/gemini-preload.mjs scripts/eval/guide_eval.mjs
+```
+
+Measured on real Why Next? traffic (Nov 29, 2026): recorded chat tokens and cost
+matched Gemini's own `usageMetadata` exactly. See
+[`examples/why-next-proxy/RESULTS.md`](examples/why-next-proxy/RESULTS.md).
 
 ## API
 
