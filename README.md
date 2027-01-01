@@ -1,5 +1,7 @@
 # RunActuals
 
+[![CI](https://github.com/pandeyaby/runactuals/actions/workflows/ci.yml/badge.svg)](https://github.com/pandeyaby/runactuals/actions/workflows/ci.yml)
+
 **Claims versus actuals, for every agent run.**
 
 RunActuals is an open-source, self-hosted flight recorder for AI agents. It takes
@@ -40,9 +42,12 @@ Without Docker (Python 3.11+):
 
 ```bash
 pip install .
-runactuals --db demo.db demo     # load the synthetic lesson-builder runs and print the report
-runactuals --db demo.db serve    # dashboard + OTLP receiver on http://127.0.0.1:4318
+python3 -m runactuals --db demo.db demo     # load the synthetic lesson-builder runs and print the report
+python3 -m runactuals --db demo.db serve    # dashboard + OTLP receiver on http://127.0.0.1:4318
 ```
+
+The `runactuals` console script works the same way once pip's script directory
+(e.g. `~/.local/bin`) is on your `PATH`.
 
 The demo output looks like this:
 
@@ -311,10 +316,11 @@ matched Gemini's own `usageMetadata` exactly. See
 ## Development
 
 ```bash
-cd tests && PYTHONPATH=../src python -m unittest -v
+pip install -e ".[dev]"   # includes opentelemetry-proto so local unittest matches CI (0 skips)
+cd tests && python3 -m unittest -v
 ```
 
-The TypeScript SDK in `sdk-ts/` is a stub for now.
+The TypeScript SDK in `sdk-ts/` is planned for v0.2 and is not usable yet (stub only).
 
 ## Roadmap
 
