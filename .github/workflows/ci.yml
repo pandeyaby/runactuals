@@ -25,6 +25,19 @@ jobs:
         run: |
           runactuals --db /tmp/demo.db demo | tee demo.txt
           grep -q "false_failures=2" demo.txt
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: pip install build twine
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Check distributions
+        run: twine check dist/*
   docker:
     runs-on: ubuntu-latest
     steps:

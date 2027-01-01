@@ -20,7 +20,22 @@ It speaks OTLP/HTTP (protobuf or JSON, gzip OK) and follows the
 It can also send the same stream on to DataCat, Grafana, or any other OTLP backend.
 RunActuals is meant to sit next to your APM, not replace it.
 
-> Status: v0.1 pre-alpha. The Python package has no runtime dependencies (stdlib only).
+> Status: v0.1.0a1 (alpha). The Python package has no runtime dependencies (stdlib only).
+
+## Install
+
+Once the first pre-release is published on PyPI:
+
+```bash
+pip install runactuals==0.1.0a1
+```
+
+Until then, install from git (current path):
+
+```bash
+git clone https://github.com/pandeyaby/runactuals && cd runactuals
+pip install .
+```
 
 ## Live demo: real runs
 
