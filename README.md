@@ -22,6 +22,38 @@ RunActuals is meant to sit next to your APM, not replace it.
 
 > Status: v0.1 pre-alpha. The Python package has no runtime dependencies (stdlib only).
 
+## Live demo: real runs
+
+Measured on the live recorder (exported Jan 1, 2027, 1:50 PM PT) from **Why Next?**
+lesson-builder Gemini steps recorded through the RunActuals proxy. Window: first run
+start **2026-11-29 16:52:35 PST** through last run start **2027-01-01 06:22:06 PST**
+(from each run's `start_ns`). Summary numbers below are copied exactly from the
+live `/api/report` payload ([trimmed summary](docs/demo/report-summary.json)).
+
+![RunActuals live dashboard — 209 real Why Next? lesson-builder runs](docs/img/live-dashboard.png)
+
+| Metric | Value |
+|---|---|
+| `runs` | 209 |
+| `claimed_successes` | 175 |
+| `verified_outcomes` | 2 |
+| `total_usd` | 0.659094 |
+| `cost_per_claimed_success` | 0.003766 |
+| `cost_per_verified_outcome` | 0.329547 |
+| `false_failures` | 0 |
+| `false_successes` | 0 |
+
+**Read the headline carefully.** Only **2 of 175** claimed successes have verified
+outcomes (CI evidence). That is why cost per verified outcome (**$0.329547**, about
+$0.33) sits far above the naive cost per claimed success (**$0.003766**, about
+$0.0038). Most runs are `succeeded` / `unverified` because no evidence adapter was
+configured on this recorder for those agents.
+
+Embedding tokens are estimated at **4 characters per token** because Gemini returns no
+embedding usage, so the **total cost is partly estimated**. Chat tokens come from
+Gemini `usageMetadata`. A full-page capture of the same dashboard is at
+[`docs/img/live-dashboard-full.png`](docs/img/live-dashboard-full.png).
+
 ## Why
 
 Here's the case that started it. A scheduled lesson-building agent pushes a lesson
