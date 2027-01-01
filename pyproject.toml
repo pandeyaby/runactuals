@@ -9,12 +9,31 @@ description = "Claims versus actuals, for every agent run. A self-hosted, OpenTe
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
+authors = [
+  { name = "Abhinav Pandey" },
+]
+keywords = [
+  "agents",
+  "opentelemetry",
+  "otel",
+  "otlp",
+  "genai",
+  "observability",
+  "flight-recorder",
+  "llm",
+]
 dependencies = []
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Programming Language :: Python :: 3",
   "Topic :: System :: Monitoring",
 ]
+
+[project.urls]
+Homepage = "https://github.com/pandeyaby/runactuals"
+Source = "https://github.com/pandeyaby/runactuals"
+Issues = "https://github.com/pandeyaby/runactuals/issues"
+Changelog = "https://github.com/pandeyaby/runactuals/blob/main/CHANGELOG.md"
 
 [project.scripts]
 runactuals = "runactuals.cli:main"
