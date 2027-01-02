@@ -177,10 +177,13 @@ class ExportStaticTest(unittest.TestCase):
             c.GEN_AI_REQUEST_MODEL: f"https://example.com/m/{SECRET}",
         })
         self.assertNotIn("runactuals.run.title", kept3)
+        # Attr URLs with embedded key-like secrets are dropped (not rewritten).
         self.assertNotIn(c.GEN_AI_REQUEST_MODEL, kept3)
         self.assertNotIn("pass@", json.dumps(kept3))
         self.assertNotIn(SECRET, json.dumps(kept3))
         self.assertNotIn("user:", public_text("//user:pass@evil.example/x"))
+        self.assertNotIn("pass@", public_text("see (//user:pass@evil.example/x)"))
+        self.assertNotIn("pass@", public_text('link="//user:pass@evil.example/x"'))
 
     def test_filter_attrs_drops_blocked_and_unknown(self):
         kept = filter_attrs({

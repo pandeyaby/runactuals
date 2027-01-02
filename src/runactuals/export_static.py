@@ -78,9 +78,9 @@ _SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PUBLIC_URL_SCHEMES = frozenset({"http", "https"})
 # Absolute URLs with ``scheme://`` (http, ftp, file, ssh, javascript, …).
 _ANY_SCHEME_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
-# Protocol-relative URLs (may carry userinfo); dropped when they stand alone
-# after whitespace / start (never match the ``//`` inside ``https://…``).
-_PROTO_REL_URL = re.compile(r"(?i)(?:(?<=\s)|^)//[^\s\"'<>]+")
+# Protocol-relative URLs (may carry userinfo). Match any ``//…`` that is not
+# the slash pair in ``scheme://`` (negative lookbehind for ``:``).
+_PROTO_REL_URL = re.compile(r"(?i)(?<!:)//[^\s\"'<>]+")
 # Opaque dangerous schemes that omit ``://``.
 _OPAQUE_DANGEROUS = re.compile(r"(?i)\b(?:javascript|data|vbscript):[^\s\"'<>]*")
 # Path- or host-like tokens that may carry a query string.
@@ -203,13 +203,14 @@ def filter_attrs(attrs: dict | None) -> dict:
                 if not cleaned:
                     n = _normalize_url_candidate(v.strip())
                     # Never fall back for scheme:// or //… (userinfo / non-http).
-                    if _HAS_SCHEME.match(n) or n.startswith("//"):
+                    if _HAS_SCHEME.match(n) or n.startswith("//") or "//" in n:
                         continue
                     cleaned = public_text(v)
-                    if not cleaned or cleaned.startswith("//"):
+                    if not cleaned or "//" in cleaned:
                         continue
-                # Attr URLs: drop rather than rewrite if a key-like secret is present.
-                elif _KEY_LIKE.search(cleaned):
+                # Attr values: drop rather than rewrite if a key-like secret is present.
+                # Evidence URLs use scrub_evidence_row and keep public commit/CI links.
+                if _KEY_LIKE.search(cleaned):
                     continue
                 out[k] = cleaned
             else:
@@ -240,15 +241,13 @@ def scrub_span(span: dict) -> dict:
 
 
 def scrub_evidence_row(row: dict) -> dict:
-    url = public_url(row.get("url"))
-    # Keep public commit/CI links intact, but never publish an embedded secret.
-    if url and _KEY_LIKE.search(url):
-        url = ""
+    # Public commit/CI links stay intact after credential/query stripping;
+    # do not drop them for key-like path false positives.
     return {
         "adapter": public_text(row.get("adapter") or ""),
         "status": public_text(row.get("status") or ""),
         "summary": public_text(row.get("summary") or ""),
-        "url": url,
+        "url": public_url(row.get("url")),
     }
 
 
