@@ -3,11 +3,11 @@
     "total_usd": 0.659094,
     "runs": 209,
     "claimed_successes": 175,
-    "verified_outcomes": 2,
+    "verified_outcomes": 87,
     "cost_per_claimed_success": 0.003766,
-    "cost_per_verified_outcome": 0.329547,
-    "unverified_usd": 0.650698,
+    "cost_per_verified_outcome": 0.007576,
+    "unverified_usd": 0.066825,
     "false_failures": 0,
-    "false_successes": 0
+    "false_successes": 4
   }
 }
