@@ -57,12 +57,35 @@ runactuals --db runactuals.db report
 
 ### Measured run
 
-> **Placeholder — fill from a real run.**
->
-> This section intentionally has no fabricated sample output, costs, token
-> counts, or screenshots. After you run the commands above on a machine with a
-> real `GEMINI_API_KEY`, paste the script stdout, a `runactuals report` excerpt
-> for agent `openai-sdk-gemini`, and (optionally) a dashboard screenshot here.
+Real run of `e07271c`, Jan 1, 2027 at 10:06 PM PT, fresh db, real Gemini key.
+The chat model's wording varies from run to run; numbers below are from this run.
+
+stdout:
+
+```
+chat model: gemini-3.5-flash-lite
+chat: RunActuals is an open-source, self-hosted flight recorder for AI agents that ingests OpenTelemetry traces, records LLM calls via a local proxy, and verifies agent claims against external evidence like GitHub and CI.
+embedding model: gemini-embedding-001
+embedding: dim=3072 preview=[0.002490370301529765, 0.021650755777955055, 0.03601684048771858, -0.07600630819797516]
+trace: b073a85a20f21f747225dcb7bcfc9643
+```
+
+`runactuals report`:
+
+```
+run                                    claimed      verified   verdict            cost  warnings
+OpenAI SDK → Gemini via proxy          succeeded    unverified consistent     $ 0.0001  
+
+runs=1 claimed_successes=1 verified_outcomes=0 false_failures=0 false_successes=0
+total=$0.0001 cost_per_verified_outcome=n/a (naive per claimed success $0.0001)
+embedding cost measured (embedding_cost_source=measured)
+audit_events=0 flagged=0
+```
+
+Spans from the db: chat `gemini-3.5-flash-lite` had input_tokens 120 and
+output_tokens 45, costing $0.0001485. Embeddings `gemini-embedding-001` had
+input_tokens 12 (`usage.source` measured), costing $0.0000018. Both are under
+`invoke_agent openai-sdk-gemini`.
 
 ### Same one-line change on other SDKs
 
