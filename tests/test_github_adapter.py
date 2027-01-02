@@ -45,11 +45,11 @@ def adapter(fake, now_s=1_800_000_000 + 4 * 3600, **kw):
     return build_adapter(spec, fetch=fake, now=lambda: now_s)
 
 
-def run(claimed="interrupted", sha=None):
+def run(claimed="interrupted", sha=None, branch="visual-draft"):
     spans = [root(claimed=claimed, start=START, end=END)]
     if sha:
         spans.append(span(start=START + 5, **{c.RA_CLAIM_KIND: "git_commit",
-                                              c.VCS_REF_HEAD_NAME: "visual-draft",
+                                              c.VCS_REF_HEAD_NAME: branch,
                                               c.VCS_REF_HEAD_REVISION: sha}))
     return group_runs(spans)[0]
 
@@ -152,6 +152,63 @@ class GitHubCommitCITest(unittest.TestCase):
         self.assertEqual(e.details["sha"], full)
         self.assertTrue(any("/commits/deadbeef" in p for p in fake.calls))
         self.assertTrue(any(f"head_sha={full}" in p for p in fake.calls))
+
+    def test_cancelled_ci_is_unknown_not_refuted(self):
+        # Live shape: validate run 48080493286 / 47843527902 concluded cancelled.
+        fake = FakeGitHub(ci={"c1": [ci("cancelled", name="validate", id=48080493286)]},
+                          on_branch={"c1"})
+        e = adapter(fake, workflows=["validate"], message_regex=None).check(
+            run("succeeded", sha="c1"))
+        self.assertEqual(e.status, "unknown")
+        self.assertIn("cancelled", e.summary)
+        self.assertIn("inconclusive", e.summary)
+        self.assertEqual(e.details["ci"][0]["conclusion"], "cancelled")
+
+    def test_cancelled_then_later_success_is_verified(self):
+        first = dict(ci("cancelled", name="validate", id=1), workflow_id=7)
+        later = dict(ci("success", name="validate", id=99), workflow_id=7)
+        fake = FakeGitHub(ci={"c2": [first, later]}, on_branch={"c2"})
+        e = adapter(fake, workflows=["validate"], message_regex=None).check(
+            run("succeeded", sha="c2"))
+        self.assertEqual(e.status, "verified")
+        self.assertIn("99", e.summary)
+
+    def test_cancelled_then_later_failure_is_still_refuted(self):
+        first = dict(ci("cancelled", name="validate", id=1), workflow_id=7)
+        later = dict(ci("failure", name="validate", id=99), workflow_id=7)
+        fake = FakeGitHub(ci={"c3": [first, later]}, on_branch={"c3"})
+        e = adapter(fake, workflows=["validate"], message_regex=None).check(
+            run("succeeded", sha="c3"))
+        self.assertEqual(e.status, "refuted")
+        self.assertIn("failure", e.summary)
+
+    def test_real_ci_failure_still_refuted(self):
+        fake = FakeGitHub(ci={"f1": [ci("failure", name="validate", id=2)]}, on_branch={"f1"})
+        e = adapter(fake, workflows=["validate"], message_regex=None).check(
+            run("succeeded", sha="f1"))
+        self.assertEqual(e.status, "refuted")
+        self.assertIn("failure", e.summary)
+
+    def test_claims_only_checks_claimed_branch_not_silent_skip(self):
+        # Live shape: lesson-builder-eval claimed commits on main while config
+        # branch was visual-draft — must produce evidence, not skip.
+        sha = "2b2a0758ecaa55d4ef5aa175ac7f31d94e8e9f10"
+        fake = FakeGitHub(ci={sha: [ci("success", name="validate", id=3)]}, on_branch={sha})
+        a = adapter(fake, workflows=["validate"], message_regex=None, claims_only=True)
+        e = a.check(run("succeeded", sha=sha, branch="main"))
+        self.assertIsNotNone(e)
+        self.assertEqual(e.status, "verified")
+        self.assertEqual(e.details["branch"], "main")
+        self.assertEqual(e.details["configured_branch"], "visual-draft")
+        self.assertTrue(any("/compare/main..." in p for p in fake.calls))
+
+    def test_claims_only_off_branch_missing_commit_is_refuted_with_reason(self):
+        fake = FakeGitHub()  # compare -> diverged
+        a = adapter(fake, workflows=["validate"], message_regex=None, claims_only=True)
+        e = a.check(run("succeeded", sha="deadbeef", branch="main"))
+        self.assertEqual(e.status, "refuted")
+        self.assertIn("not on main", e.summary)
+        self.assertEqual(e.details["branch"], "main")
 
 
 if __name__ == "__main__":

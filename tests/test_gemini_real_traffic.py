@@ -212,6 +212,26 @@ class ClaimsOnlyTest(unittest.TestCase):
         self.assertEqual(e.status, "refuted")
         self.assertIn("not on main", e.summary)
 
+    def test_claim_on_other_branch_is_checked_not_skipped(self):
+        calls = []
+
+        def fetch(path):
+            calls.append(path)
+            if "/commits?" in path:
+                return []
+            if "/compare/" in path:
+                return {"status": "diverged"}
+            raise AssertionError(path)
+        a = build_adapter({"adapter": "github_commit_ci", "repo": "o/r", "branch": "visual-draft",
+                           "claims_only": True}, fetch=fetch, now=lambda: 2e9)
+        run = group_runs([root(), span(**{c.RA_CLAIM_KIND: "git_commit", c.VCS_REF_HEAD_NAME: "main",
+                                          c.VCS_REF_HEAD_REVISION: "69f24ab9"})])[0]
+        self.assertTrue(a.applies(run))
+        e = a.check(run)
+        self.assertEqual(e.status, "refuted")
+        self.assertIn("not on main", e.summary)
+        self.assertTrue(any("/compare/main..." in p for p in calls))
+
 
 if __name__ == "__main__":
     unittest.main()
