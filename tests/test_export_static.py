@@ -171,6 +171,16 @@ class ExportStaticTest(unittest.TestCase):
         self.assertNotIn("pass@", json.dumps(kept2))
         self.assertNotIn("token=", json.dumps(kept2))
         self.assertEqual(kept2.get(c.GEN_AI_AGENT_NAME), "example.com/hook")
+        # Protocol-relative userinfo must not fall back into the export.
+        kept3 = filter_attrs({
+            "runactuals.run.title": "//user:pass@evil.example/path",
+            c.GEN_AI_REQUEST_MODEL: f"https://example.com/m/{SECRET}",
+        })
+        self.assertNotIn("runactuals.run.title", kept3)
+        self.assertNotIn(c.GEN_AI_REQUEST_MODEL, kept3)
+        self.assertNotIn("pass@", json.dumps(kept3))
+        self.assertNotIn(SECRET, json.dumps(kept3))
+        self.assertNotIn("user:", public_text("//user:pass@evil.example/x"))
 
     def test_filter_attrs_drops_blocked_and_unknown(self):
         kept = filter_attrs({
@@ -309,6 +319,19 @@ class ExportStaticTest(unittest.TestCase):
         self.assertEqual(data["summary"]["claimed_successes"], 1)
         index = Path(self.out, "index.html").read_text(encoding="utf-8")
         self.assertIn("succeeded", index.lower())
+
+    def test_empty_claim_falls_back_to_span_status(self):
+        store = Store(self.db)
+        # Empty claimed_status must not become "unknown"; Run falls back to OK→succeeded.
+        store.add_spans([
+            root("empty", agent="bot", claimed="",
+                 start=1, end=2, **{"runactuals.run.title": "Empty claim"}),
+        ])
+        export_static(store, self.out)
+        store.close()
+        data = json.loads(Path(self.out, "data", "report.json").read_text())
+        self.assertEqual(data["runs"][0]["claimed"], "succeeded")
+        self.assertEqual(data["summary"]["claimed_successes"], 1)
 
 
 if __name__ == "__main__":

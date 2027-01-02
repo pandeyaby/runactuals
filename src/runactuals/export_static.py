@@ -78,6 +78,9 @@ _SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PUBLIC_URL_SCHEMES = frozenset({"http", "https"})
 # Absolute URLs with ``scheme://`` (http, ftp, file, ssh, javascript, …).
 _ANY_SCHEME_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
+# Protocol-relative URLs (may carry userinfo); dropped when they stand alone
+# after whitespace / start (never match the ``//`` inside ``https://…``).
+_PROTO_REL_URL = re.compile(r"(?i)(?:(?<=\s)|^)//[^\s\"'<>]+")
 # Opaque dangerous schemes that omit ``://``.
 _OPAQUE_DANGEROUS = re.compile(r"(?i)\b(?:javascript|data|vbscript):[^\s\"'<>]*")
 # Path- or host-like tokens that may carry a query string.
@@ -140,6 +143,7 @@ def public_text(value: Any, *, allow_empty: bool = True) -> str:
         return ""
     text = _KEY_LIKE.sub("", text)
     text = _OPAQUE_DANGEROUS.sub("", text)
+    text = _PROTO_REL_URL.sub("", text)
 
     def _scrub_scheme_url(m: re.Match[str]) -> str:
         # Keep sanitized http(s); drop every other scheme (including userinfo).
@@ -188,15 +192,24 @@ def filter_attrs(attrs: dict | None) -> dict:
         if k not in ALLOWED_ATTR_KEYS or _blocked_attr_key(k):
             continue
         if k == c.RA_CLAIMED_STATUS:
+            # Falsy means absent (same as Run.claimed_status); omit rather than invent.
+            if not v:
+                continue
             out[k] = _claimed_status(v)
             continue
         if isinstance(v, str):
             if _is_standalone_url(v):
-                cleaned = public_url(v) or public_text(v)
+                cleaned = public_url(v)
                 if not cleaned:
-                    continue
-                # Reject leftovers that still look like an absolute non-http URL.
-                if _HAS_SCHEME.match(_normalize_url_candidate(cleaned)) and not public_url(cleaned):
+                    n = _normalize_url_candidate(v.strip())
+                    # Never fall back for scheme:// or //… (userinfo / non-http).
+                    if _HAS_SCHEME.match(n) or n.startswith("//"):
+                        continue
+                    cleaned = public_text(v)
+                    if not cleaned or cleaned.startswith("//"):
+                        continue
+                # Attr URLs: drop rather than rewrite if a key-like secret is present.
+                elif _KEY_LIKE.search(cleaned):
                     continue
                 out[k] = cleaned
             else:
@@ -227,11 +240,15 @@ def scrub_span(span: dict) -> dict:
 
 
 def scrub_evidence_row(row: dict) -> dict:
+    url = public_url(row.get("url"))
+    # Keep public commit/CI links intact, but never publish an embedded secret.
+    if url and _KEY_LIKE.search(url):
+        url = ""
     return {
         "adapter": public_text(row.get("adapter") or ""),
         "status": public_text(row.get("status") or ""),
         "summary": public_text(row.get("summary") or ""),
-        "url": public_url(row.get("url")),
+        "url": url,
     }
 
 
@@ -273,12 +290,17 @@ def _claimed_status(value: Any) -> str:
 
 
 def _normalize_claimed_spans(spans: list[dict]) -> list[dict]:
-    """Rewrite claimed_status on every span before outcomes/cost are computed."""
+    """Normalize claimed_status before outcomes/cost; preserve Run's falsy→status fallback."""
     out: list[dict] = []
     for s in spans:
         attrs = dict(s.get("attributes") or {})
         if c.RA_CLAIMED_STATUS in attrs:
-            attrs[c.RA_CLAIMED_STATUS] = _claimed_status(attrs[c.RA_CLAIMED_STATUS])
+            raw = attrs[c.RA_CLAIMED_STATUS]
+            # Match Run.claimed_status: falsy means absent → fall back to span status.
+            if not raw:
+                attrs.pop(c.RA_CLAIMED_STATUS, None)
+            else:
+                attrs[c.RA_CLAIMED_STATUS] = _claimed_status(raw)
         out.append({**s, "attributes": attrs})
     return out
 
