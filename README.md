@@ -118,6 +118,24 @@ embedding usage, so the **total cost is partly estimated**. Chat tokens come fro
 Gemini `usageMetadata`. A full-page capture of the same dashboard is at
 [`docs/img/live-dashboard-full.png`](docs/img/live-dashboard-full.png).
 
+## How RunActuals differs
+
+RunActuals is an open-source project that checks what an agent or build run
+*claims* (success, cost, commit) against external evidence—GitHub commit + CI,
+and measured proxy cost—then surfaces false successes, false failures, and cost
+per verified outcome. It ingests OTLP/HTTP traces and can forward that same
+stream to other OTLP backends.
+
+Use the projects below for tracing and LLM observability; use RunActuals for
+claims-versus-evidence. They compose over OTLP.
+
+| Project | Use it for |
+|---|---|
+| [Langfuse](https://langfuse.com/docs/observability/overview) | Open-source LLM observability and application tracing (prompts, responses, tokens, tools), built on OpenTelemetry. |
+| [Arize Phoenix](https://arize.com/docs/phoenix) | Open-source platform to trace, evaluate, and improve AI agents on OpenTelemetry. |
+| [OpenLLMetry](https://www.traceloop.com/docs/openllmetry/introduction) (Traceloop) | OpenTelemetry extensions that instrument LLM apps so you can export traces to Traceloop or your existing observability stack. |
+| RunActuals | Claims vs evidence: false success/failure, cost per verified outcome; OTLP ingest and forward. |
+
 ## Why
 
 Here's the case that started it. A scheduled lesson-building agent pushes a lesson
