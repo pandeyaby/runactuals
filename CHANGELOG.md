@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [0.1.0a1] — 2027-01-01
+
+First public alpha on PyPI.
+
+- OTLP/HTTP ingest (protobuf or JSON, gzip OK), SQLite store, four claimed-vs-actual checks, GitHub commit+CI evidence adapter, dashboard, and synthetic `demo` path
+- `runactuals replay` for read-only back-tests from TOML case files; CI evidence taken from the pushed head in the run window
+- Recording HTTP proxy and MCP stdio wrapper for OpenAI, Anthropic, Gemini, and MCP traffic (tokens, latency, price-table cost; keys forwarded upstream and stripped from stored data)
+- Real Gemini traffic fixes: decode compressed responses before parsing usage, estimate embedding tokens when the provider returns none, count thinking tokens as output, and compare agent cost claims with recorded spend
+- Launch hygiene: CI badge, `python -m runactuals` as the documented CLI, optional `[dev]` extra for `opentelemetry-proto`, sdk-ts marked as a v0.2 stub
+- Measured live Why Next? demo numbers and screenshots in the README
+- Packaging for the alpha release: version bump to `0.1.0a1`, PyPI trusted-publishing (OIDC) release workflow, and release docs
+
+[0.1.0a1]: https://github.com/pandeyaby/runactuals/releases/tag/v0.1.0a1

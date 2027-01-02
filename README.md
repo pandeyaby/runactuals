@@ -1,6 +1,7 @@
 # RunActuals
 
 [![CI](https://github.com/pandeyaby/runactuals/actions/workflows/ci.yml/badge.svg)](https://github.com/pandeyaby/runactuals/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/runactuals.svg)](https://pypi.org/project/runactuals/)
 
 **Claims versus actuals, for every agent run.**
 
@@ -17,25 +18,73 @@ run it answers four questions:
 
 It speaks OTLP/HTTP (protobuf or JSON, gzip OK) and follows the
 [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai).
-It can also send the same stream on to DataCat, Grafana, or any other OTLP backend.
+It can also send the same stream on to
+[DataCat](https://github.com/replit/datacat), Grafana, or any other OTLP backend.
 RunActuals is meant to sit next to your APM, not replace it.
 
 > Status: v0.1.0a1 (alpha). The Python package has no runtime dependencies (stdlib only).
 
 ## Install
 
-Once the first pre-release is published on PyPI:
-
 ```bash
-pip install runactuals==0.1.0a1
+pip install --pre runactuals
+# or pin the alpha: pip install runactuals==0.1.0a1
 ```
 
-Until then, install from git (current path):
+`--pre` is required while only alpha versions exist on PyPI. An exact `==0.1.0a1`
+pin also works without `--pre`.
+
+## Quickstart (~60 seconds)
+
+No clone needed. From any directory with Python 3.11+:
+
+```bash
+pip install --pre runactuals
+python -m runactuals --db demo.db demo     # load synthetic lesson-builder runs and print the report
+python -m runactuals --db demo.db serve    # dashboard + OTLP receiver
+# open http://127.0.0.1:4318/
+```
+
+The `runactuals` console script works the same way once pip's script directory
+(e.g. `~/.local/bin`) is on your `PATH`.
+
+### From a repo checkout
+
+Git clone + local install:
 
 ```bash
 git clone https://github.com/pandeyaby/runactuals && cd runactuals
 pip install .
+python -m runactuals --db demo.db demo
+python -m runactuals --db demo.db serve
 ```
+
+Docker Compose (also needs a checkout):
+
+```bash
+git clone https://github.com/pandeyaby/runactuals && cd runactuals
+docker compose up --build
+open http://localhost:4318/      # dashboard, pre-seeded with synthetic demo runs
+```
+
+The demo output looks like this:
+
+```
+run                                    claimed      verified   verdict            cost  warnings
+Build lesson: Thunder and Lightning    succeeded    succeeded  consistent     $ 0.0270
+Build lesson: K-Pg Extinction          interrupted  succeeded  false_failure  $ 0.0270  repeated_tool_call
+Build lesson: Mixed Numbers            failed       succeeded  false_failure  $ 0.0270
+Build lesson: Telescopes               succeeded    failed     false_success  $ 0.0270
+Build lesson: Tectonic Plates          failed       failed     consistent     $ 0.0370  repeated_tool_call, retry_storm
+Build lesson: Area of Compound Shapes  succeeded    succeeded  consistent     $ 0.0270  quality_drift
+
+runs=6 claimed_successes=3 verified_outcomes=4 false_failures=2 false_successes=1
+total=$0.1720 cost_per_verified_outcome=$0.0430 (naive per claimed success $0.0573)
+```
+
+The demo data is synthetic (fake SHAs and CI run IDs, plus a fixture GitHub API), but
+it runs through the real path: SDK → OTLP/HTTP → recorder → SQLite → evidence adapter
+→ checks → dashboard.
 
 ## Live demo: real runs
 
@@ -76,44 +125,6 @@ commit, then waits about 20 minutes for an end-to-end CI job. The scheduler time
 run out and marks it **failed/interrupted**, even though the commit already landed and
 CI went green. Trace tools show a red span. RunActuals shows a **FALSE FAILURE** with
 the commit SHA and the CI run ID as proof.
-
-## Quickstart (5 minutes)
-
-```bash
-git clone https://github.com/pandeyaby/runactuals && cd runactuals
-docker compose up --build
-open http://localhost:4318/      # dashboard, pre-seeded with synthetic demo runs
-```
-
-Without Docker (Python 3.11+):
-
-```bash
-pip install .
-python3 -m runactuals --db demo.db demo     # load the synthetic lesson-builder runs and print the report
-python3 -m runactuals --db demo.db serve    # dashboard + OTLP receiver on http://127.0.0.1:4318
-```
-
-The `runactuals` console script works the same way once pip's script directory
-(e.g. `~/.local/bin`) is on your `PATH`.
-
-The demo output looks like this:
-
-```
-run                                    claimed      verified   verdict            cost  warnings
-Build lesson: Thunder and Lightning    succeeded    succeeded  consistent     $ 0.0270
-Build lesson: K-Pg Extinction          interrupted  succeeded  false_failure  $ 0.0270  repeated_tool_call
-Build lesson: Mixed Numbers            failed       succeeded  false_failure  $ 0.0270
-Build lesson: Telescopes               succeeded    failed     false_success  $ 0.0270
-Build lesson: Tectonic Plates          failed       failed     consistent     $ 0.0370  repeated_tool_call, retry_storm
-Build lesson: Area of Compound Shapes  succeeded    succeeded  consistent     $ 0.0270  quality_drift
-
-runs=6 claimed_successes=3 verified_outcomes=4 false_failures=2 false_successes=1
-total=$0.1720 cost_per_verified_outcome=$0.0430 (naive per claimed success $0.0573)
-```
-
-The demo data is synthetic (fake SHAs and CI run IDs, plus a fixture GitHub API), but
-it runs through the real path: SDK → OTLP/HTTP → recorder → SQLite → evidence adapter
-→ checks → dashboard.
 
 ## Instrument an agent
 
@@ -191,6 +202,8 @@ use the GitHub CLI's login instead of a `GITHUB_TOKEN`. For agents whose normal 
 isn't a commit (evals, indexers), set `claims_only = true`: only runs that claim a commit
 are checked, instead of every run without one being refuted.
 
+From a repo checkout (the `examples/` configs are not shipped in the PyPI wheel):
+
 ```bash
 runactuals --db runactuals.db verify --config examples/lesson-builder.toml
 runactuals --db runactuals.db serve --config examples/lesson-builder.toml   # re-checks every 5 minutes
@@ -204,6 +217,8 @@ checks the real repository, read-only. See
 [`examples/why-next-replay.toml`](examples/why-next-replay.toml): it covers 18 real
 Why Next? lesson-builder runs from Nov 6–17, 2026. Eleven were marked failed or
 interrupted, and seven were marked succeeded as controls.
+
+From a repo checkout:
 
 ```bash
 runactuals --db replay.db replay examples/why-next-replay.toml
@@ -342,7 +357,8 @@ propagate a `traceparent` header from the SDK span, or set
 
 Scripts that call `fetch` with a hard-coded Gemini URL (as the Why Next? Guide
 eval and vector builder do) can be routed without code changes using
-[`examples/why-next-proxy/gemini-preload.mjs`](examples/why-next-proxy/gemini-preload.mjs):
+[`examples/why-next-proxy/gemini-preload.mjs`](examples/why-next-proxy/gemini-preload.mjs)
+(from a repo checkout):
 
 ```bash
 RA_TRACEPARENT=00-<trace>-<span>-01 RA_AGENT=guide-eval \
@@ -361,6 +377,8 @@ matched Gemini's own `usageMetadata` exactly. See
 - Proxy (default `http://127.0.0.1:8787`, or `serve --proxy-port`): `GET /healthz`, plus the path prefixes in the proxy section above.
 
 ## Development
+
+From a repo checkout:
 
 ```bash
 pip install -e ".[dev]"   # includes opentelemetry-proto so local unittest matches CI (0 skips)
