@@ -22,16 +22,16 @@ It can also send the same stream on to
 [DataCat](https://github.com/replit/datacat), Grafana, or any other OTLP backend.
 RunActuals is meant to sit next to your APM, not replace it.
 
-> Status: v0.1.0a1 (alpha). The Python package has no runtime dependencies (stdlib only).
+> Status: v0.1.0a2 (alpha). The Python package has no runtime dependencies (stdlib only).
 
 ## Install
 
 ```bash
 pip install --pre runactuals
-# or pin the alpha: pip install runactuals==0.1.0a1
+# or pin the alpha: pip install runactuals==0.1.0a2
 ```
 
-`--pre` is required while only alpha versions exist on PyPI. An exact `==0.1.0a1`
+`--pre` is required while only alpha versions exist on PyPI. An exact `==0.1.0a2`
 pin also works without `--pre`.
 
 ## Quickstart (~60 seconds)

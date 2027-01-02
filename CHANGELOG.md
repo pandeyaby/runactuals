@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.0a2] — 2027-01-02
+
+Docs and packaging refresh so PyPI shows the live install path.
+
+- README Install/Quickstart now points at the published PyPI package (`pip install --pre runactuals`), with checkout-only examples labeled separately
+- Packaging metadata for PyPI: `project.urls`, keywords, author, PyPI badge, and DataCat link
+
+[0.1.0a2]: https://github.com/pandeyaby/runactuals/releases/tag/v0.1.0a2
+
 ## [0.1.0a1] — 2027-01-01
 
 First public alpha on PyPI.
