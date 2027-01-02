@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- `runactuals export-static --out DIR`: write a redacted, self-contained static
+  dashboard (HTML + JSON) from the SQLite db for offline / GitHub Pages hosting.
+  Allowlist-only export drops previews, headers, prompts, completions, tool-call
+  arguments, and URL query strings.
+- GitHub Pages workflow (`.github/workflows/pages.yml`) deploys committed `site/`
+  on push to `main` and `workflow_dispatch` (inert until Pages is enabled).
 - Drop-in example: official OpenAI Python SDK → RunActuals proxy → Gemini
   OpenAI-compatible API (`examples/openai_sdk_gemini.py`, `examples/README.md`)
 - Proxy: measure OpenAI-compatible Gemini `/v1beta/openai/embeddings` via
