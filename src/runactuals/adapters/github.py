@@ -95,9 +95,24 @@ def default_fetch(api: str, token_env: str = "GITHUB_TOKEN", anonymous: bool = F
                 return body
         except urllib.error.HTTPError as exc:
             remaining, reset_at = _rate_headers(exc.headers)
+            retry_after = exc.headers.get("Retry-After")
             if reset_at is not None:
                 state["reset_at"] = reset_at
-            if exc.code in (403, 429) and (exc.code == 429 or remaining == 0):
+            elif retry_after is not None and str(retry_after).replace(".", "", 1).isdigit():
+                state["reset_at"] = time.time() + float(retry_after)
+            body = ""
+            try:
+                body = (exc.read() or b"").decode("utf-8", "replace")[:500].lower()
+            except Exception:
+                pass
+            # Primary limit: 403/429 with Remaining=0. Secondary: 403 + Retry-After
+            # (or a "rate limit" body) even when Remaining is still > 0.
+            limited = (
+                exc.code == 429
+                or (exc.code == 403 and (
+                    remaining == 0 or retry_after is not None or "rate limit" in body))
+            )
+            if limited:
                 state["exhausted"] = True
                 raise RateLimited(state["reset_at"]) from exc
             raise
@@ -216,9 +231,15 @@ class GitHubCommitCI:
                 return candidate, ci
         return sha, []
 
+    def applies(self, run) -> bool:
+        """True when this adapter has something to check for ``run`` (no API calls)."""
+        if self.claims_only and not self._claimed_sha(run):
+            return False
+        return True
+
     # -- the check
     def check(self, run) -> Evidence | None:
-        if self.claims_only and not self._claimed_sha(run):
+        if not self.applies(run):
             return None
         try:
             return self._check(run)

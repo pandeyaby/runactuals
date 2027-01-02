@@ -49,6 +49,11 @@ def verify_runs(store: Store, config: dict, recheck: bool = False,
             prev = latest.get(run.trace_id, {}).get(adapter.name)
             if prev and prev["status"] in FINAL and not recheck:
                 continue
+            # Skip adapters that would return None (e.g. claims_only with no claim)
+            # so a rate-limit stop cannot invent pending rows for them.
+            applies = getattr(adapter, "applies", None)
+            if callable(applies) and not applies(run):
+                continue
             work.append((run, adapter))
 
     for i, (run, adapter) in enumerate(work):
@@ -76,9 +81,6 @@ def verify_runs(store: Store, config: dict, recheck: bool = False,
     if pending_rest:
         summary = recorded[-1]["summary"] if recorded else "GitHub API rate limit exhausted"
         for run, adapter in pending_rest:
-            prev = latest.get(run.trace_id, {}).get(adapter.name)
-            if prev and prev["status"] in FINAL and not recheck:
-                continue
             store.add_evidence(run.trace_id, adapter.name, "pending", summary, "",
                                {"rate_limited": True})
             recorded.append({"trace_id": run.trace_id, "agent": run.agent, "status": "pending",

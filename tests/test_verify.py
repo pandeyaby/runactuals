@@ -173,6 +173,57 @@ class AnonymousAuthAndCacheTest(unittest.TestCase):
                 fetch("/repos/o/r/actions/runs?head_sha=y")
             self.assertEqual(cm.exception.reset_at, 1_900_000_000.0)
 
+    def test_secondary_rate_limit_403_with_retry_after(self):
+        import urllib.error
+
+        class FakeErr(urllib.error.HTTPError):
+            def __init__(self):
+                # HTTPError needs fp; provide a body mentioning secondary rate limit.
+                import io
+                super().__init__("https://api.github.com/x", 403, "Forbidden",
+                                 {"Retry-After": "30", "X-RateLimit-Remaining": "40"},
+                                 io.BytesIO(b'{"message":"You have exceeded a secondary rate limit"}'))
+
+        with mock.patch("urllib.request.urlopen", side_effect=FakeErr()):
+            fetch = default_fetch("https://api.github.com", anonymous=True)
+            with self.assertRaises(RateLimited):
+                fetch("/repos/o/r/commits?sha=main")
+            with self.assertRaises(RateLimited):
+                fetch("/repos/o/r/commits?sha=main")  # exhausted; no further HTTP
+
+
+class ClaimsOnlyRateLimitTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(f"{self.tmp.name}/ra.db")
+        self.config = {"agents": [{"name": "bot", "evidence": {
+            "adapter": "github_commit_ci", "repo": "o/r", "branch": "visual-draft",
+            "workflows": ["CI"], "grace_minutes": 0, "claims_only": True}}]}
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_rate_limit_does_not_pending_claims_only_skips(self):
+        # One run with a claim (will hit rate limit), one without (must not get pending).
+        _claimed_run(self.store, "with", "bot", "a1", 1 * S, 2 * S)
+        self.store.add_spans([root(trace="skip", agent="bot", claimed="succeeded",
+                                   start=3 * S, end=4 * S)])
+
+        def limited(path):
+            if "/commits?" in path:
+                return []
+            if "/compare/" in path:
+                raise RateLimited(1_900_000_000, "GitHub API rate limit exhausted")
+            raise AssertionError(path)
+
+        rows = verify_runs(self.store, self.config, fetch=limited, now=lambda: 1_800_000_000)
+        self.assertEqual([r["trace_id"] for r in rows], ["with"])
+        self.assertEqual(rows[0]["status"], "pending")
+        latest = self.store.latest_evidence()
+        self.assertIn("with", latest)
+        self.assertNotIn("skip", latest)
+
 
 if __name__ == "__main__":
     unittest.main()
