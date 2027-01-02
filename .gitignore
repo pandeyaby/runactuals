@@ -7,5 +7,7 @@ dist/
 *.db
 *.db-journal
 data/
+!site/data/
+!site/data/**
 node_modules/
 .env
