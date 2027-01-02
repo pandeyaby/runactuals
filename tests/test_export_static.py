@@ -127,13 +127,25 @@ class ExportStaticTest(unittest.TestCase):
     def test_public_text_and_safe_trace_id(self):
         # Redact the secret in place; keep surrounding ordinary text.
         self.assertEqual(public_text(f"ok {SECRET}"), "ok")
+        self.assertEqual(public_text(f"token_{SECRET}"), "token_")
         self.assertEqual(public_text("fine"), "fine")
         self.assertEqual(public_text("risk-assessment"), "risk-assessment")
+        self.assertEqual(public_text("Deploy https://github.com/org/repo"),
+                         "Deploy https://github.com/org/repo")
         self.assertNotIn("token=", public_text("HTTPS://ex.com/x?token=sekrit"))
         self.assertEqual(safe_trace_filename("abc123"), "abc123")
         self.assertIsNone(safe_trace_filename("../etc/passwd"))
         self.assertIsNone(safe_trace_filename("/tmp/x"))
         self.assertIsNone(safe_trace_filename("a/b"))
+
+    def test_filter_attrs_keeps_free_text_with_question_mark(self):
+        kept = filter_attrs({
+            "runactuals.run.title": "Ready? Ship it",
+            c.GEN_AI_REQUEST_MODEL: f"m {SECRET}?x=1",
+        })
+        self.assertEqual(kept["runactuals.run.title"], "Ready? Ship it")
+        self.assertNotIn(SECRET, kept.get(c.GEN_AI_REQUEST_MODEL, ""))
+        self.assertNotIn("sk-ant-", kept.get(c.GEN_AI_REQUEST_MODEL, ""))
 
     def test_filter_attrs_drops_blocked_and_unknown(self):
         kept = filter_attrs({

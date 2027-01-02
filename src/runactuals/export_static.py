@@ -58,31 +58,31 @@ BLOCKED_ATTR_KEY_PARTS = (
 )
 
 # Values that look like secrets or credentials must not survive the export.
-# Keep patterns strict (prefix + length) so ordinary words are not blanked.
+# Length floors avoid ordinary words; lookbehind only blocks alphanumerics so
+# prefixes like ``token_sk-…`` still match. Matches are substituted in place.
 _KEY_LIKE = re.compile(
     r"(?i)("
     r"\bBearer\s+\S+"
-    r"|(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_-])sk-proj-[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}"
-    r"|(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}"
-    r"|(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|(?<![A-Za-z0-9_-])AKIA[A-Z0-9]{16}"
+    r"|(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9])sk-proj-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|(?<![A-Za-z0-9])AKIA[A-Z0-9]{16}"
     r")"
 )
 
 _SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PUBLIC_URL_SCHEMES = frozenset({"http", "https"})
 _EMBEDDED_URL = re.compile(r"(?i)\bhttps?://[^\s\"'<>]+")
-_CTRL_OR_WS = re.compile(r"[\x00-\x20\x7f]+")
+_CTRL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]+")  # C0 controls except tab/space
 
 
 def _normalize_url_candidate(url: str) -> str:
-    """Strip controls/whitespace and normalize backslashes before scheme checks."""
-    # Browsers ignore tabs/newlines in href schemes; collapse them out first.
-    return _CTRL_OR_WS.sub("", str(url)).replace("\\", "/")
+    """Strip C0 controls browsers ignore in schemes; normalize backslashes."""
+    return _CTRL.sub("", str(url)).replace("\\", "/").replace("\t", "").replace(" ", "")
 
 
 def public_url(url: str | None) -> str:
@@ -101,14 +101,12 @@ def public_url(url: str | None) -> str:
         if not scheme and p.netloc:
             return ""
         if not scheme and not p.netloc:
-            # Relative or bare path — still strip ?query / #fragment; never keep "//...".
             if raw.startswith("//"):
                 return ""
             path = raw.split("?", 1)[0].split("#", 1)[0]
             if path.startswith("//"):
                 return ""
-            return path
-        # Rebuild netloc without userinfo (user:password@).
+            return _KEY_LIKE.sub("", path)
         host = p.hostname or ""
         try:
             port = p.port
@@ -118,7 +116,7 @@ def public_url(url: str | None) -> str:
             host = f"{host}:{port}"
         if not host:
             return ""
-        return urlunparse((scheme, host, p.path, "", "", ""))
+        return _KEY_LIKE.sub("", urlunparse((scheme, host, p.path, "", "", "")))
     except (ValueError, TypeError):
         return ""
 
@@ -130,11 +128,11 @@ def public_text(value: Any, *, allow_empty: bool = True) -> str:
     text = str(value)
     if not allow_empty and not text:
         return ""
-    # Redact key-like substrings in place (don't blank the whole field).
     text = _KEY_LIKE.sub("", text)
-    # Strip query/userinfo from any http(s) URLs embedded in free text (any case).
+
     def _scrub_match(m: re.Match[str]) -> str:
         return public_url(m.group(0)) or ""
+
     text = _EMBEDDED_URL.sub(_scrub_match, text)
     text = _KEY_LIKE.sub("", text)
     return text.strip()
@@ -155,11 +153,16 @@ def _blocked_attr_key(key: str) -> bool:
     return any(part in compact for part in BLOCKED_ATTR_KEY_PARTS)
 
 
-def _looks_urlish(value: str) -> bool:
-    lowered = _normalize_url_candidate(value).lower()
+def _is_standalone_url(value: str) -> bool:
+    """True when the whole string is a single URL/path, not free text mentioning one."""
+    s = value.strip()
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    n = _normalize_url_candidate(s).lower()
     return (
-        "://" in lowered or lowered.startswith("//") or "?" in value
-        or "\\" in value or lowered.startswith("javascript:") or lowered.startswith("data:")
+        n.startswith("http://") or n.startswith("https://")
+        or n.startswith("//") or n.startswith("javascript:")
+        or n.startswith("data:") or n.startswith("/")
     )
 
 
@@ -169,14 +172,18 @@ def filter_attrs(attrs: dict | None) -> dict:
     for k, v in (attrs or {}).items():
         if k not in ALLOWED_ATTR_KEYS or _blocked_attr_key(k):
             continue
+        if k == c.RA_CLAIMED_STATUS:
+            out[k] = _claimed_status(v)
+            continue
         if isinstance(v, str):
-            if _looks_urlish(v):
-                cleaned = public_url(v)
+            # Always redact secrets / scrub embedded URLs in free text first.
+            cleaned = public_text(v)
+            if cleaned == "" and v != "":
+                continue
+            # Standalone URL values are reduced to sanitized http(s)/path form.
+            if _is_standalone_url(v) or _is_standalone_url(cleaned):
+                cleaned = public_url(v if _is_standalone_url(v) else cleaned)
                 if not cleaned:
-                    continue
-            else:
-                cleaned = public_text(v)
-                if cleaned == "" and v != "":
                     continue
             out[k] = cleaned
         else:
@@ -327,9 +334,11 @@ def _report_for_html(report: Report) -> Report:
     for r in report.runs:
         spans = [scrub_span(s) for s in r.spans]
         root = next((s for s in spans if s["span_id"] == r.root["span_id"]), spans[0])
-        # Drop status_message attr if somehow present; title/claimed come from allowlisted attrs.
+        # Drop status_message; force claimed_status to the public enum for HTML badges.
         root_attrs = dict(root["attributes"])
         root_attrs.pop(c.RA_STATUS_MESSAGE, None)
+        root_attrs[c.RA_CLAIMED_STATUS] = _claimed_status(
+            root_attrs.get(c.RA_CLAIMED_STATUS) or report.outcomes[r.trace_id].claimed)
         root = {**root, "attributes": root_attrs, "status_message": ""}
         agent = public_text(root_attrs.get(c.GEN_AI_AGENT_NAME) or r.agent) or "unknown"
         scrubbed_runs.append(Run(trace_id=r.trace_id, agent=agent, root=root, spans=spans))
