@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -174,20 +175,26 @@ class AnonymousAuthAndCacheTest(unittest.TestCase):
             self.assertEqual(cm.exception.reset_at, 1_900_000_000.0)
 
     def test_secondary_rate_limit_403_with_retry_after(self):
+        import io
         import urllib.error
 
         class FakeErr(urllib.error.HTTPError):
             def __init__(self):
-                # HTTPError needs fp; provide a body mentioning secondary rate limit.
-                import io
-                super().__init__("https://api.github.com/x", 403, "Forbidden",
-                                 {"Retry-After": "30", "X-RateLimit-Remaining": "40"},
-                                 io.BytesIO(b'{"message":"You have exceeded a secondary rate limit"}'))
+                # Secondary limits often send both Retry-After and X-RateLimit-Reset;
+                # the secondary wait (Retry-After) must win over the primary reset.
+                super().__init__(
+                    "https://api.github.com/x", 403, "Forbidden",
+                    {"Retry-After": "30", "X-RateLimit-Remaining": "40",
+                     "X-RateLimit-Reset": "9999999999"},
+                    io.BytesIO(b'{"message":"You have exceeded a secondary rate limit"}'))
 
+        before = time.time()
         with mock.patch("urllib.request.urlopen", side_effect=FakeErr()):
             fetch = default_fetch("https://api.github.com", anonymous=True)
-            with self.assertRaises(RateLimited):
+            with self.assertRaises(RateLimited) as cm:
                 fetch("/repos/o/r/commits?sha=main")
+            self.assertLess(cm.exception.reset_at, before + 60)
+            self.assertNotEqual(cm.exception.reset_at, 9_999_999_999.0)
             with self.assertRaises(RateLimited):
                 fetch("/repos/o/r/commits?sha=main")  # exhausted; no further HTTP
 

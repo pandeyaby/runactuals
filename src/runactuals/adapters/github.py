@@ -96,10 +96,15 @@ def default_fetch(api: str, token_env: str = "GITHUB_TOKEN", anonymous: bool = F
         except urllib.error.HTTPError as exc:
             remaining, reset_at = _rate_headers(exc.headers)
             retry_after = exc.headers.get("Retry-After")
+            # Prefer Retry-After when present (secondary limits send both headers;
+            # the secondary wait is the one that matters). Else use primary reset.
+            resets = []
+            if retry_after is not None and str(retry_after).replace(".", "", 1).isdigit():
+                resets.append(time.time() + float(retry_after))
             if reset_at is not None:
-                state["reset_at"] = reset_at
-            elif retry_after is not None and str(retry_after).replace(".", "", 1).isdigit():
-                state["reset_at"] = time.time() + float(retry_after)
+                resets.append(reset_at)
+            if resets:
+                state["reset_at"] = min(resets)
             body = ""
             try:
                 body = (exc.read() or b"").decode("utf-8", "replace")[:500].lower()
