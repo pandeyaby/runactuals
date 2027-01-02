@@ -633,8 +633,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 spans = build_spans(
                     provider, method, up_path, headers, body, status, resp_headers, resp_body,
                     start_ns, end_ns, self.server.agent, embedding_tokens=None)
-                # Store-only: OTLP does not upsert by span id, so export once after measure.
-                self.server.writer.write(spans, export=False)
+                # Durable provisional only when a Store exists. Default `runactuals proxy`
+                # is OTLP-only (no --db); export=False would be a no-op there, and OTLP
+                # does not upsert by span id — so we keep the span in memory and export
+                # once after countTokens below.
+                if self.server.writer.store is not None:
+                    self.server.writer.write(spans, export=False)
             except Exception:
                 log.exception("failed to record %s %s", method, redact_path_and_query(self.path))
             try:
@@ -646,7 +650,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 try:
                     if measured[0] is not None:
                         apply_measured_embedding_tokens(spans, measured[0])
-                    # Final write: store upsert + single OTLP export (measured or estimated).
+                    # Single OTLP export (and store upsert) with measured or estimated tokens.
                     self.server.writer.write(spans, export=True)
                 except Exception:
                     log.exception("failed to finalize embed %s",
