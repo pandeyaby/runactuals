@@ -12,8 +12,9 @@ START, END = 1_800_000_000 * S, (1_800_000_000 + 1260) * S  # a 21-minute run
 
 
 class FakeGitHub:
-    def __init__(self, commits=(), ci=None, on_branch=()):
+    def __init__(self, commits=(), ci=None, on_branch=(), resolve=None):
         self.commits, self.ci, self.on_branch, self.calls = list(commits), ci or {}, set(on_branch), []
+        self.resolve = resolve or {}
 
     def __call__(self, path):
         self.calls.append(path)
@@ -24,6 +25,9 @@ class FakeGitHub:
         if "/actions/runs?" in path:
             sha = path.split("head_sha=")[1].split("&")[0]
             return {"workflow_runs": self.ci.get(sha, [])}
+        if "/commits/" in path:
+            short = path.rsplit("/", 1)[1]
+            return {"sha": self.resolve.get(short, short)}
         raise AssertionError(path)
 
 
@@ -129,6 +133,25 @@ class GitHubCommitCITest(unittest.TestCase):
     def test_unknown_adapter_name(self):
         with self.assertRaises(ValueError):
             build_adapter({"adapter": "nope"})
+
+    def test_unknown_auth_rejected(self):
+        with self.assertRaises(ValueError):
+            build_adapter({"adapter": "github_commit_ci", "repo": "o/r", "branch": "main",
+                           "auth": "pat"})
+
+    def test_auth_none_uses_anonymous_fetch(self):
+        a = build_adapter({"adapter": "github_commit_ci", "repo": "o/r", "branch": "main",
+                           "auth": "none", "fetch": FakeGitHub()})
+        self.assertIsNotNone(a)
+
+    def test_abbreviated_claimed_sha_is_resolved_for_ci(self):
+        full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        fake = FakeGitHub(ci={full: [ci()]}, on_branch={"deadbeef"}, resolve={"deadbeef": full})
+        e = adapter(fake, message_regex=None).check(run("succeeded", sha="deadbeef"))
+        self.assertEqual(e.status, "verified")
+        self.assertEqual(e.details["sha"], full)
+        self.assertTrue(any("/commits/deadbeef" in p for p in fake.calls))
+        self.assertTrue(any(f"head_sha={full}" in p for p in fake.calls))
 
 
 if __name__ == "__main__":

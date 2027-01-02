@@ -205,8 +205,8 @@ grace_minutes = 45
 **`github_commit_ci`** verifies that a commit landed on `branch` and that its GitHub
 Actions runs finished green. If the run claimed a SHA, the adapter checks that the SHA
 is on the branch. If the run didn't claim one (the usual case when a run gets killed),
-it looks for a matching commit inside the run's time window plus `grace_minutes`. It
-reads `GITHUB_TOKEN` from the environment for private repos. Results:
+it looks for a matching commit inside the run's time window plus `grace_minutes`.
+Results:
 
 - `verified`: the commit is on the branch and CI is green.
 - `refuted`: no commit was found after the grace window, the commit isn't on the branch, or CI failed.
@@ -215,16 +215,31 @@ reads `GITHUB_TOKEN` from the environment for private repos. Results:
 
 GitHub Actions runs only on the pushed head, not on every commit in a push. So the
 CI verdict comes from the newest commit in the run's window, at or after the matched
-commit, that has a workflow run. That's the run's final state. Set `auth = "gh"` to
-use the GitHub CLI's login instead of a `GITHUB_TOKEN`. For agents whose normal output
-isn't a commit (evals, indexers), set `claims_only = true`: only runs that claim a commit
-are checked, instead of every run without one being refuted.
+commit, that has a workflow run. That's the run's final state. Auth options:
+
+- `auth = "token"` (default): send `Authorization: Bearer $GITHUB_TOKEN` when set
+  (needed for private repos).
+- `auth = "gh"`: use the GitHub CLI's login; no token in env or config.
+- `auth = "none"`: anonymous GitHub REST for **public** repos only. Never sends an
+  Authorization header. Limited to **60 requests/hour**; when the rate limit is
+  exhausted, verify stops cleanly and leaves remaining runs `pending` (not failed).
+  Commit→CI lookups are cached so repeated runs on the same SHA cost one call.
+
+For agents whose normal output isn't a commit (evals, indexers), set
+`claims_only = true`: only runs that claim a commit are checked, instead of every
+run without one being refuted.
+
+`verify` is incremental: it skips runs that already have a final `verified` /
+`refuted` evidence row and re-checks `pending` ones. Pass `--limit N` to bound a
+pass. `serve --verify-config PATH --verify-every MINUTES` runs that same
+incremental verify in a background thread (errors are logged; ingest keeps
+serving). `--config` remains an alias for `--verify-config`.
 
 From a repo checkout (the `examples/` configs are not shipped in the PyPI wheel):
 
 ```bash
-runactuals --db runactuals.db verify --config examples/lesson-builder.toml
-runactuals --db runactuals.db serve --config examples/lesson-builder.toml   # re-checks every 5 minutes
+runactuals --db runactuals.db verify --config examples/lesson-builder.toml --limit 20
+runactuals --db runactuals.db serve --verify-config examples/lesson-builder.toml --verify-every 5
 ```
 
 ## Back-test on real history: `runactuals replay`

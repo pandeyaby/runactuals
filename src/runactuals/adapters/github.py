@@ -6,6 +6,16 @@ If it did not (the common case when a run is killed mid-way), the adapter looks
 for a commit on the branch inside the run's time window, optionally matching a
 message regex. That is exactly how a run marked "failed" gets caught having
 actually shipped.
+
+Auth options (``auth`` in the evidence config):
+
+- ``"token"`` (default): send ``Authorization: Bearer $GITHUB_TOKEN`` when set.
+- ``"gh"``: fetch through the GitHub CLI so the token stays inside ``gh``.
+- ``"none"``: anonymous GitHub REST (public repos only). Never sends an
+  Authorization header, even if ``GITHUB_TOKEN`` is set. Anonymous use is
+  limited to 60 requests/hour; the fetcher reads ``X-RateLimit-Remaining`` /
+  ``X-RateLimit-Reset`` and raises ``RateLimited`` when exhausted so verify can
+  stop cleanly and leave remaining runs ``pending``.
 """
 
 from __future__ import annotations
@@ -25,24 +35,92 @@ from .. import conventions as c
 from .base import Evidence
 
 OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+AUTH_OPTIONS = ("token", "gh", "none")
 
 Fetch = Callable[[str], object]
+
+
+class RateLimited(Exception):
+    """GitHub API primary rate limit exhausted; stop and leave runs pending."""
+
+    def __init__(self, reset_at: float | None = None, message: str = "GitHub API rate limit exhausted"):
+        self.reset_at = reset_at
+        super().__init__(message)
+
+    def summary(self) -> str:
+        if self.reset_at:
+            when = datetime.fromtimestamp(self.reset_at, tz=timezone.utc).strftime("%H:%M:%SZ")
+            return f"{self.args[0]}; retry after {when}"
+        return self.args[0]
 
 
 def _iso(ns: int) -> str:
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def default_fetch(api: str, token_env: str = "GITHUB_TOKEN") -> Fetch:
+def _rate_headers(headers) -> tuple[int | None, float | None]:
+    remaining = headers.get("X-RateLimit-Remaining")
+    reset = headers.get("X-RateLimit-Reset")
+    rem = int(remaining) if remaining is not None and str(remaining).isdigit() else None
+    rst = float(reset) if reset is not None and str(reset).replace(".", "", 1).isdigit() else None
+    return rem, rst
+
+
+def default_fetch(api: str, token_env: str = "GITHUB_TOKEN", anonymous: bool = False) -> Fetch:
+    """HTTP fetch against the GitHub REST API.
+
+    When ``anonymous`` is true (``auth = "none"``), no Authorization header is
+    sent. Anonymous use is limited to 60 requests/hour.
+    """
+    state = {"exhausted": False, "reset_at": None}
+
     def fetch(path: str):
+        if state["exhausted"]:
+            raise RateLimited(state["reset_at"])
         req = urllib.request.Request(api.rstrip("/") + path, headers={
             "Accept": "application/vnd.github+json", "User-Agent": "runactuals",
             "X-GitHub-Api-Version": "2022-11-28"})
-        token = os.environ.get(token_env)
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read())
+        if not anonymous:
+            token = os.environ.get(token_env)
+            if token:
+                req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                remaining, reset_at = _rate_headers(resp.headers)
+                body = json.loads(resp.read())
+                if reset_at is not None:
+                    state["reset_at"] = reset_at
+                if remaining is not None and remaining <= 0:
+                    state["exhausted"] = True
+                return body
+        except urllib.error.HTTPError as exc:
+            remaining, reset_at = _rate_headers(exc.headers)
+            retry_after = exc.headers.get("Retry-After")
+            # Prefer Retry-After when present (secondary limits send both headers;
+            # the secondary wait is the one that matters). Else use primary reset.
+            resets = []
+            if retry_after is not None and str(retry_after).replace(".", "", 1).isdigit():
+                resets.append(time.time() + float(retry_after))
+            if reset_at is not None:
+                resets.append(reset_at)
+            if resets:
+                state["reset_at"] = min(resets)
+            body = ""
+            try:
+                body = (exc.read() or b"").decode("utf-8", "replace")[:500].lower()
+            except Exception:
+                pass
+            # Primary limit: 403/429 with Remaining=0. Secondary: 403 + Retry-After
+            # (or a "rate limit" body) even when Remaining is still > 0.
+            limited = (
+                exc.code == 429
+                or (exc.code == 403 and (
+                    remaining == 0 or retry_after is not None or "rate limit" in body))
+            )
+            if limited:
+                state["exhausted"] = True
+                raise RateLimited(state["reset_at"]) from exc
+            raise
     return fetch
 
 
@@ -73,12 +151,23 @@ class GitHubCommitCI:
         self.workflows = set(workflows or [])
         self.grace_ns = int(grace_minutes * 60e9)
         if fetch is None:
-            fetch = gh_cli_fetch(api) if auth == "gh" else default_fetch(api, token_env)
+            if auth == "gh":
+                fetch = gh_cli_fetch(api)
+            elif auth == "none":
+                # Anonymous GitHub REST: public repos only, 60 requests/hour.
+                fetch = default_fetch(api, token_env, anonymous=True)
+            elif auth == "token":
+                fetch = default_fetch(api, token_env, anonymous=False)
+            else:
+                raise ValueError(f"unknown auth {auth!r}; use one of {list(AUTH_OPTIONS)}")
         self.fetch = fetch
         self.now = now
         # For agents whose normal output is not a commit (evals, indexers): only check runs
         # that claim one, instead of refuting every run with no commit in its window.
         self.claims_only = claims_only
+        # commit SHA -> CI workflow runs; shared across checks in one verify pass.
+        self._ci_cache: dict[str, list[dict]] = {}
+        self._sha_cache: dict[str, str] = {}
 
     # -- helpers
     def _claimed_sha(self, run) -> str | None:
@@ -87,6 +176,17 @@ class GitHubCommitCI:
             if a.get(c.VCS_REF_HEAD_REVISION) and a.get(c.VCS_REF_HEAD_NAME, self.branch) == self.branch:
                 return str(a[c.VCS_REF_HEAD_REVISION])
         return None
+
+    def _resolve_sha(self, sha: str) -> str:
+        """Expand an abbreviated SHA; Actions ``head_sha`` needs the full 40 chars."""
+        if len(sha) >= 40:
+            return sha
+        if sha in self._sha_cache:
+            return self._sha_cache[sha]
+        data = self.fetch(f"/repos/{self.repo}/commits/{urllib.parse.quote(sha)}") or {}
+        full = str(data.get("sha") or sha)
+        self._sha_cache[sha] = full
+        return full
 
     def _window_commits(self, run) -> list[dict]:
         """Commits on the branch during the run plus grace, newest first."""
@@ -104,6 +204,9 @@ class GitHubCommitCI:
 
     def _ci(self, sha: str) -> list[dict]:
         """Latest attempt of each (filtered) workflow that ran on this exact commit."""
+        sha = self._resolve_sha(sha)
+        if sha in self._ci_cache:
+            return self._ci_cache[sha]
         data = self.fetch(f"/repos/{self.repo}/actions/runs?head_sha={sha}&per_page=100") or {}
         latest: dict[str, dict] = {}
         for r in data.get("workflow_runs", []):
@@ -112,7 +215,9 @@ class GitHubCommitCI:
             key = str(r.get("workflow_id") or r.get("name"))
             if key not in latest or (r.get("id") or 0) > (latest[key].get("id") or 0):
                 latest[key] = r
-        return list(latest.values())
+        runs = list(latest.values())
+        self._ci_cache[sha] = runs
+        return runs
 
     def _ci_for(self, sha: str, window: list[dict]) -> tuple[str, list[dict]]:
         """CI for the run's final state, which includes ``sha``.
@@ -131,12 +236,20 @@ class GitHubCommitCI:
                 return candidate, ci
         return sha, []
 
+    def applies(self, run) -> bool:
+        """True when this adapter has something to check for ``run`` (no API calls)."""
+        if self.claims_only and not self._claimed_sha(run):
+            return False
+        return True
+
     # -- the check
     def check(self, run) -> Evidence | None:
-        if self.claims_only and not self._claimed_sha(run):
+        if not self.applies(run):
             return None
         try:
             return self._check(run)
+        except RateLimited:
+            raise  # verify_runs stops and leaves remaining runs pending
         except (urllib.error.URLError, OSError, ValueError) as exc:
             return Evidence(self.name, "unknown", f"GitHub lookup failed: {type(exc).__name__}",
                             details={"error": str(exc)[:200]})
@@ -152,6 +265,7 @@ class GitHubCommitCI:
                 return Evidence(self.name, "refuted",
                                 f"claimed commit {sha[:8]} is not on {self.branch}",
                                 details={"sha": sha, "source": source})
+            sha = self._resolve_sha(sha)
         else:
             source = "found in run window"
             if not matched:
