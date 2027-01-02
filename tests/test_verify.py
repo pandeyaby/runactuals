@@ -276,6 +276,24 @@ class CancelledRecheckTest(unittest.TestCase):
             "summary": "commit x on visual-draft; CI validate cancelled (run 9)",
             "details": {},
         }))
+        # Older adapter: cancelled counted as bad even when a sibling workflow was green.
+        self.assertTrue(cancelled_only_refutation({
+            "status": "refuted",
+            "summary": "CI Nightly cancelled (run 2)",
+            "details": {"ci": [
+                {"status": "completed", "conclusion": "success", "name": "CI"},
+                {"status": "completed", "conclusion": "cancelled", "name": "Nightly"},
+            ]},
+        }))
+        # Cancelled mixed with a real failure must stay final.
+        self.assertFalse(cancelled_only_refutation({
+            "status": "refuted",
+            "summary": "CI Nightly cancelled (run 2)",
+            "details": {"ci": [
+                {"status": "completed", "conclusion": "failure", "name": "CI"},
+                {"status": "completed", "conclusion": "cancelled", "name": "Nightly"},
+            ]},
+        }))
 
     def test_stale_cancelled_refutation_is_rechecked_without_flag(self):
         _claimed_run(self.store, "t1", "bot", "c1", 1 * S, 2 * S)

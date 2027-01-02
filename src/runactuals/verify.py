@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 
 from .adapters import build_adapter
-from .adapters.github import RateLimited
+from .adapters.github import INCONCLUSIVE_CONCLUSIONS, OK_CONCLUSIONS, RateLimited
 from .model import group_runs
 from .store import Store
 
@@ -23,7 +23,10 @@ def cancelled_only_refutation(prev: dict) -> bool:
     """True when stored evidence was refuted solely because CI was cancelled.
 
     Safe to re-check without a full ``--recheck``: cancelled is inconclusive, not
-    a real failure. Detects from ``details.ci`` when present, else from summary.
+    a real failure. Older adapters treated cancelled as ``bad`` even when sibling
+    workflows were green, so a row with mixed ``cancelled`` + OK conclusions is
+    also eligible. Real failure conclusions stay final. Detects from
+    ``details.ci`` when present, else from summary.
     """
     if prev.get("status") != "refuted":
         return False
@@ -33,7 +36,10 @@ def cancelled_only_refutation(prev: dict) -> bool:
         if not completed:
             return False
         conclusions = {r.get("conclusion") for r in completed}
-        return bool(conclusions) and conclusions <= {"cancelled"}
+        if not (conclusions & INCONCLUSIVE_CONCLUSIONS):
+            return False
+        # Any non-OK, non-cancelled conclusion (failure, timed_out, …) is a real refute.
+        return not (conclusions - OK_CONCLUSIONS - INCONCLUSIVE_CONCLUSIONS)
     summary = (prev.get("summary") or "").lower()
     return "cancelled" in summary and "ci " in summary
 
