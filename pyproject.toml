@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "runactuals"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Claims versus actuals, for every agent run. A self-hosted, OpenTelemetry-native flight recorder for AI agents."
 readme = "README.md"
 license = "Apache-2.0"

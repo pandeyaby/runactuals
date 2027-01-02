@@ -4,21 +4,24 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
-- `runactuals export-static --out DIR`: write a redacted, self-contained static
-  dashboard (HTML + JSON) from the SQLite db for offline / GitHub Pages hosting.
-  Allowlist-only export drops previews, headers, prompts, completions, tool-call
-  arguments, and URL query strings.
-- GitHub Pages workflow (`.github/workflows/pages.yml`) deploys committed `site/`
-  on push to `main` and `workflow_dispatch` (inert until Pages is enabled).
-- Drop-in example: official OpenAI Python SDK → RunActuals proxy → Gemini
-  OpenAI-compatible API (`examples/openai_sdk_gemini.py`, `examples/README.md`)
-- Proxy: measure OpenAI-compatible Gemini `/v1beta/openai/embeddings` via
-  `models.countTokens` when the response omits usage; remap OpenAI-compat
-  `Authorization: Bearer` to `x-goog-api-key` for that native countTokens call
-- Gemini embedding spans: measure input tokens with free `models.countTokens` after
-  responding (no client latency), fall back to chars/4 only on failure, and mark
-  `runactuals.usage.source` as measured or estimated. Reports/dashboard/README label
-  embedding cost measured, estimated, or mixed.
+## [0.1.0a3] — 2027-01-02
+
+Product and docs refresh since `v0.1.0a2` (PRs #8–#14).
+
+- README: “How RunActuals differs” comparison section vs peer projects (#8)
+- Anonymous GitHub evidence auth (`auth = "none"`), incremental `verify`, and
+  `serve --verify-config` / `--verify-every` for background re-checks without a PAT (#9)
+- Cancelled CI is inconclusive (not a false success); claims checked against the
+  claimed branch/SHA; auto-recheck of cancel-only refutations (#10)
+- README live-demo numbers refreshed from the Jan 1 8:47 PM PT recorder snapshot (#11)
+- Gemini embedding tokens measured via free `models.countTokens` (chars/4 fallback),
+  with `runactuals.usage.source` / report `embedding_cost_source` measured|estimated|mixed (#12)
+- OpenAI SDK → Gemini OpenAI-compat drop-in example; proxy measures
+  `/v1beta/openai/embeddings` via countTokens and remaps Bearer → `x-goog-api-key` (#13)
+- `runactuals export-static --out DIR`: allowlisted redacted static dashboard +
+  committed `site/` snapshot and inert GitHub Pages workflow (#14)
+
+[0.1.0a3]: https://github.com/pandeyaby/runactuals/releases/tag/v0.1.0a3
 
 ## [0.1.0a2] — 2027-01-02
 
