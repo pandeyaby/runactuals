@@ -1,4 +1,4 @@
-"""runactuals serve | verify | demo | report | proxy | wrap"""
+"""runactuals serve | verify | demo | report | proxy | wrap | export-static"""
 
 from __future__ import annotations
 
@@ -122,6 +122,15 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--agent", default=os.environ.get("RUNACTUALS_AGENT", "mcp"))
     w.add_argument("command", nargs=argparse.REMAINDER, help="command to wrap, after --")
 
+    es = sub.add_parser(
+        "export-static",
+        help="write a redacted, self-contained static dashboard (HTML + JSON) from the db",
+    )
+    es.add_argument(
+        "--out", required=True,
+        help="output directory (created if missing); suitable for GitHub Pages site/",
+    )
+
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -179,6 +188,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report_json(store), indent=1))
         else:
             _print_report(build_report(store.spans(), store.latest_evidence()))
+        return 0
+    if a.cmd == "export-static":
+        from .export_static import export_static
+        out = export_static(store, a.out)
+        print(f"wrote redacted static snapshot to {out}/ "
+              f"(index.html, runs/*.html, data/report.json)")
         return 0
 
     srv = serve(store, a.host, a.port, forward=a.forward,

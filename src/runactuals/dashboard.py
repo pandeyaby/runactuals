@@ -40,13 +40,20 @@ def _usd(v: float | None) -> str:
     return "n/a" if v is None else f"${v:.4f}" if v < 1 else f"${v:,.2f}"
 
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, extra_header_html: str = "") -> str:
     return (f"<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             f"<title>{escape(title)}</title><style>{CSS}</style><header><h1>RunActuals</h1>"
-            f"<p class=tag>Claims versus actuals, for every agent run.</p></header><main>{body}</main></html>")
+            f"<p class=tag>Claims versus actuals, for every agent run.</p>{extra_header_html}"
+            f"</header><main>{body}</main></html>")
 
 
-def render_index(report: Report) -> str:
+def render_index(report: Report, *, run_href=None, extra_header_html: str = "") -> str:
+    """Render the dashboard index.
+
+    ``run_href`` maps a trace id to an href (default ``/runs/<id>``). Pass a
+    relative builder such as ``lambda tid: f"runs/{tid}.html"`` for static export.
+    """
+    link = run_href or (lambda tid: f"/runs/{tid}")
     c = report.cost
     loops = sum(1 for ws in report.warnings.values() if ws)
     flagged = sum(1 for e in report.audit if e["flag"])
@@ -80,12 +87,12 @@ def render_index(report: Report) -> str:
                             for w in report.warnings.get(r.trace_id, [])) or "<small>none</small>"
         msg = f"<br><small>{escape(r.status_message)}</small>" if r.status_message else ""
         html.append(
-            f"<tr><td>{_t(r.start_ns)}</td><td><a href='/runs/{escape(r.trace_id)}'>{escape(r.title)}</a>"
+            f"<tr><td>{_t(r.start_ns)}</td><td><a href='{escape(link(r.trace_id))}'>{escape(r.title)}</a>"
             f"<br><small>{escape(r.agent)}</small></td><td>{_badge(r.claimed_status)}{msg}</td>"
             f"<td>{verdict}</td><td>{ev}</td><td>{_usd(run_cost(r))}</td><td>{warns}</td></tr>")
     html.append("</table>")
     html.append(render_audit(report.audit))
-    return _page("RunActuals", "".join(html))
+    return _page("RunActuals", "".join(html), extra_header_html=extra_header_html)
 
 
 def render_audit(events: list[dict]) -> str:
@@ -104,21 +111,25 @@ def render_audit(events: list[dict]) -> str:
     return "".join(html)
 
 
-def render_run(report: Report, trace_id: str) -> str | None:
+def render_run(report: Report, trace_id: str, *, home_href: str = "/",
+               extra_header_html: str = "") -> str | None:
     run = next((r for r in report.runs if r.trace_id == trace_id), None)
     if not run:
         return None
     o = report.outcomes[trace_id]
     emb = embedding_cost_label(embedding_cost_source([run]))
     emb_bit = f" &middot; {escape(emb)}" if emb else ""
-    html = [f"<p><a href='/'>&larr; all runs</a></p><h2>{escape(run.title)}</h2>",
+    html = [f"<p><a href='{escape(home_href)}'>&larr; all runs</a></p><h2>{escape(run.title)}</h2>",
             f"<p>Agent <b>{escape(run.agent)}</b> &middot; trace <code>{escape(trace_id)}</code><br>"
             f"Claimed {_badge(run.claimed_status)} &middot; verified {_badge(o.actual)} "
             f"&middot; cost {_usd(run_cost(run))}{emb_bit}</p>"]
     html.append("<h2>Evidence</h2><table><tr><th>Adapter</th><th>Status</th><th>Summary</th></tr>")
     for e in o.evidence:
+        summary = escape(e["summary"])
+        if e.get("url"):
+            summary = f'<a href="{escape(e["url"])}">{summary}</a>'
         html.append(f"<tr><td>{escape(e['adapter'])}</td><td>{_badge(e['status'])}</td>"
-                    f"<td>{escape(e['summary'])}</td></tr>")
+                    f"<td>{summary}</td></tr>")
     html.append("</table><h2>Spans</h2><table><tr><th>Offset</th><th>Name</th><th>Status</th><th>Attributes</th></tr>")
     for s in run.spans:
         attrs = ", ".join(f"{escape(k)}={escape(str(v))}" for k, v in s["attributes"].items())
@@ -126,4 +137,4 @@ def render_run(report: Report, trace_id: str) -> str | None:
         html.append(f"<tr><td>+{(s['start_ns'] - run.start_ns) / 1e9:.0f}s</td><td>{escape(s['name'])}</td>"
                     f"<td>{_badge(st, 'bad' if st == 'error' else 'na')}</td><td><small>{attrs}</small></td></tr>")
     html.append("</table>")
-    return _page(run.title, "".join(html))
+    return _page(run.title, "".join(html), extra_header_html=extra_header_html)

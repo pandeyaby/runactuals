@@ -88,6 +88,8 @@ it runs through the real path: SDK → OTLP/HTTP → recorder → SQLite → evi
 
 ## Live demo: real runs
 
+[Live demo (snapshot, Jan 1, 2027)](https://pandeyaby.github.io/runactuals/) — redacted, read-only snapshot of real data.
+
 Measured on the live recorder (exported Jan 1, 2027, 8:47 PM PT) from **Why Next?**
 lesson-builder Gemini steps recorded through the RunActuals proxy. Window: first run
 start **2026-11-29 16:52:35 PST** through last run start **2027-01-01 06:22:06 PST**
