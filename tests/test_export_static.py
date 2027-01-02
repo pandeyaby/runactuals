@@ -118,11 +118,18 @@ class ExportStaticTest(unittest.TestCase):
         )
         self.assertEqual(public_url("/path?x=1"), "/path")
         self.assertEqual(public_url("javascript:alert(1)"), "")
+        self.assertEqual(public_url("java\tscript:alert(1)"), "")
         self.assertEqual(public_url("data:text/html,hi"), "")
+        self.assertEqual(public_url("\\\\evil.example/x"), "")
+        self.assertEqual(public_url("/\\evil.example/x"), "")
+        self.assertEqual(public_url("https://example.com:notaport/x"), "")
 
     def test_public_text_and_safe_trace_id(self):
-        self.assertEqual(public_text(f"ok {SECRET}"), "")
+        # Redact the secret in place; keep surrounding ordinary text.
+        self.assertEqual(public_text(f"ok {SECRET}"), "ok")
         self.assertEqual(public_text("fine"), "fine")
+        self.assertEqual(public_text("risk-assessment"), "risk-assessment")
+        self.assertNotIn("token=", public_text("HTTPS://ex.com/x?token=sekrit"))
         self.assertEqual(safe_trace_filename("abc123"), "abc123")
         self.assertIsNone(safe_trace_filename("../etc/passwd"))
         self.assertIsNone(safe_trace_filename("/tmp/x"))
@@ -204,6 +211,9 @@ class ExportStaticTest(unittest.TestCase):
         self.assertNotIn("javascript:alert(1)", urls)
         for e in run["evidence"]:
             self.assertNotIn(SECRET, e["summary"])
+            self.assertNotIn("sk-ant-", e["summary"])
+        # Claimed status must never fall back to a secret-bearing original.
+        self.assertIn(run["claimed"], {"succeeded", "failed", "interrupted", "unknown"})
         for s in run["spans"]:
             for key in s["attributes"]:
                 self.assertIn(key, ALLOWED_ATTR_KEYS)

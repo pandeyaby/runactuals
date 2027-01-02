@@ -58,64 +58,86 @@ BLOCKED_ATTR_KEY_PARTS = (
 )
 
 # Values that look like secrets or credentials must not survive the export.
+# Keep patterns strict (prefix + length) so ordinary words are not blanked.
 _KEY_LIKE = re.compile(
     r"(?i)("
-    r"Bearer\s+\S+"
-    r"|sk-[A-Za-z0-9_-]{8,}"
-    r"|sk-ant-[A-Za-z0-9_-]{8,}"
-    r"|sk-proj-[A-Za-z0-9_-]{8,}"
-    r"|AIza[A-Za-z0-9_-]{20,}"
-    r"|gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|AKIA[A-Z0-9]{16}"
+    r"\bBearer\s+\S+"
+    r"|(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])sk-proj-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|(?<![A-Za-z0-9_-])AKIA[A-Z0-9]{16}"
     r")"
 )
 
 _SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PUBLIC_URL_SCHEMES = frozenset({"http", "https"})
+_EMBEDDED_URL = re.compile(r"(?i)\bhttps?://[^\s\"'<>]+")
+_CTRL_OR_WS = re.compile(r"[\x00-\x20\x7f]+")
+
+
+def _normalize_url_candidate(url: str) -> str:
+    """Strip controls/whitespace and normalize backslashes before scheme checks."""
+    # Browsers ignore tabs/newlines in href schemes; collapse them out first.
+    return _CTRL_OR_WS.sub("", str(url)).replace("\\", "/")
 
 
 def public_url(url: str | None) -> str:
     """Keep http(s) host/path only; drop credentials, query, fragment, and other schemes."""
     if not url:
         return ""
-    raw = str(url).strip()
-    p = urlparse(raw)
-    scheme = (p.scheme or "").lower()
-    if scheme and scheme not in _PUBLIC_URL_SCHEMES:
-        return ""  # javascript:, data:, etc.
-    if not scheme and not p.netloc:
-        # Relative or bare path — still strip ?query / #fragment; never keep "//...".
-        if raw.startswith("//"):
+    try:
+        raw = _normalize_url_candidate(url)
+        if not raw:
             return ""
-        path = raw.split("?", 1)[0].split("#", 1)[0]
-        return path
-    # Rebuild netloc without userinfo (user:password@).
-    host = p.hostname or ""
-    if p.port:
-        host = f"{host}:{p.port}"
-    if not host:
+        p = urlparse(raw)
+        scheme = (p.scheme or "").lower()
+        if scheme and scheme not in _PUBLIC_URL_SCHEMES:
+            return ""  # javascript:, data:, etc.
+        # Protocol-relative or backslash-normalized "//host/..." — reject.
+        if not scheme and p.netloc:
+            return ""
+        if not scheme and not p.netloc:
+            # Relative or bare path — still strip ?query / #fragment; never keep "//...".
+            if raw.startswith("//"):
+                return ""
+            path = raw.split("?", 1)[0].split("#", 1)[0]
+            if path.startswith("//"):
+                return ""
+            return path
+        # Rebuild netloc without userinfo (user:password@).
+        host = p.hostname or ""
+        try:
+            port = p.port
+        except ValueError:
+            return ""
+        if port:
+            host = f"{host}:{port}"
+        if not host:
+            return ""
+        return urlunparse((scheme, host, p.path, "", "", ""))
+    except (ValueError, TypeError):
         return ""
-    return urlunparse((scheme, host, p.path, "", "", ""))
 
 
 def public_text(value: Any, *, allow_empty: bool = True) -> str:
-    """Stringify a public field; drop key-like secrets and scrub embedded URLs."""
+    """Stringify a public field; redact key-like secrets and scrub embedded URLs."""
     if value is None:
         return ""
     text = str(value)
     if not allow_empty and not text:
         return ""
-    if _KEY_LIKE.search(text):
-        return ""
-    # Strip query strings from any http(s) URLs embedded in free text.
+    # Redact key-like substrings in place (don't blank the whole field).
+    text = _KEY_LIKE.sub("", text)
+    # Strip query/userinfo from any http(s) URLs embedded in free text (any case).
     def _scrub_match(m: re.Match[str]) -> str:
         return public_url(m.group(0)) or ""
-    text = re.sub(r"https?://[^\s\"'<>]+", _scrub_match, text)
-    if _KEY_LIKE.search(text):
-        return ""
-    return text
+    text = _EMBEDDED_URL.sub(_scrub_match, text)
+    text = _KEY_LIKE.sub("", text)
+    return text.strip()
 
 
 def safe_trace_filename(trace_id: str) -> str | None:
@@ -133,6 +155,14 @@ def _blocked_attr_key(key: str) -> bool:
     return any(part in compact for part in BLOCKED_ATTR_KEY_PARTS)
 
 
+def _looks_urlish(value: str) -> bool:
+    lowered = _normalize_url_candidate(value).lower()
+    return (
+        "://" in lowered or lowered.startswith("//") or "?" in value
+        or "\\" in value or lowered.startswith("javascript:") or lowered.startswith("data:")
+    )
+
+
 def filter_attrs(attrs: dict | None) -> dict:
     """Allowlist span/resource attributes; drop previews, headers, prompts, etc."""
     out: dict[str, Any] = {}
@@ -140,12 +170,13 @@ def filter_attrs(attrs: dict | None) -> dict:
         if k not in ALLOWED_ATTR_KEYS or _blocked_attr_key(k):
             continue
         if isinstance(v, str):
-            cleaned = public_text(v)
-            if cleaned == "" and v != "":
-                continue
-            if "://" in v or "?" in v:
-                cleaned = public_url(v) or cleaned
+            if _looks_urlish(v):
+                cleaned = public_url(v)
                 if not cleaned:
+                    continue
+            else:
+                cleaned = public_text(v)
+                if cleaned == "" and v != "":
                     continue
             out[k] = cleaned
         else:
@@ -183,11 +214,16 @@ def _as_int(value: Any) -> int:
     try:
         if value is None or value is False:
             return 0
+        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            return 0
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
-            return int(float(value))
-        except (TypeError, ValueError):
+            f = float(value)
+            if f != f or f in (float("inf"), float("-inf")):
+                return 0
+            return int(f)
+        except (TypeError, ValueError, OverflowError):
             return 0
 
 
@@ -195,9 +231,20 @@ def _as_float(value: Any) -> float:
     try:
         if value is None or value is False:
             return 0.0
-        return float(value)
-    except (TypeError, ValueError):
+        f = float(value)
+        if f != f or f in (float("inf"), float("-inf")):
+            return 0.0
+        return f
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+
+
+def _claimed_status(value: Any) -> str:
+    """Export a claimed status enum only; never fall back to a secret-bearing original."""
+    text = public_text(value).lower()
+    if text in {c.CLAIMED_SUCCEEDED, c.CLAIMED_FAILED, c.CLAIMED_INTERRUPTED}:
+        return text
+    return "unknown"
 
 
 def public_report_json(report: Report) -> dict:
@@ -212,7 +259,7 @@ def public_report_json(report: Report) -> dict:
         ) or {}
         title = public_text(root_attrs.get("runactuals.run.title") or r.title)
         agent = public_text(root_attrs.get(c.GEN_AI_AGENT_NAME) or r.agent) or "unknown"
-        claimed = public_text(root_attrs.get(c.RA_CLAIMED_STATUS) or o.claimed) or o.claimed
+        claimed = _claimed_status(root_attrs.get(c.RA_CLAIMED_STATUS) or o.claimed)
         models, tokens_in, tokens_out, usage_sources = [], 0, 0, set()
         for s in spans:
             a = s["attributes"]
@@ -288,7 +335,7 @@ def _report_for_html(report: Report) -> Report:
         scrubbed_runs.append(Run(trace_id=r.trace_id, agent=agent, root=root, spans=spans))
     outcomes = {
         tid: Outcome(
-            claimed=public_text(o.claimed) or o.claimed,
+            claimed=_claimed_status(o.claimed),
             actual=o.actual, mismatch=o.mismatch,
             evidence=[scrub_evidence_row(e) for e in o.evidence])
         for tid, o in report.outcomes.items()
