@@ -15,8 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from runactuals import conventions as c
 from runactuals.model import group_runs
 from runactuals.prices import cost_usd
-from runactuals.proxy import (apply_measured_embedding_tokens, build_spans, infer_route,
-                              serve_proxy, sse_payloads, upstream_url)
+from runactuals.proxy import (apply_measured_embedding_tokens, build_spans,
+                              count_tokens_headers, embedding_contents,
+                              gemini_count_tokens_path, infer_route, serve_proxy,
+                              sse_payloads, upstream_url)
 from runactuals.record import SpanWriter
 from runactuals.redact import REDACTED
 from runactuals.store import Store
@@ -47,21 +49,33 @@ class FakeAPI(ThreadingHTTPServer):
         self.handler = self._default
 
     def _default(self, method, path, headers, body):
-        if path.startswith("/v1/chat/completions") or path.startswith("/v1/responses"):
+        path_only = path.split("?")[0]
+        if (path_only.startswith("/v1/chat/completions") or path_only.startswith("/v1/responses")
+                or path_only.endswith("/openai/chat/completions")):
+            # OpenAI native and Gemini OpenAI-compatible chat shapes.
+            model = "gpt-4o-mini"
+            if "/openai/" in path_only:
+                try:
+                    model = json.loads(body.decode()).get("model") or "gemini-3.5-flash-lite"
+                except (ValueError, UnicodeDecodeError):
+                    model = "gemini-3.5-flash-lite"
             if b'"stream": true' in body or b'"stream":true' in body:
+                usage = (
+                    '{"usage":{"prompt_tokens":10,"completion_tokens":20},'
+                    f'"choices":[{{"delta":{{}},"finish_reason":"stop"}}],"model":"{model}"}}'
+                )
                 payload = (
                     b'data: {"id":"c","choices":[{"delta":{"content":"hi"}}]}\n\n'
-                    b'data: {"usage":{"prompt_tokens":10,"completion_tokens":20},'
-                    b'"choices":[{"delta":{},"finish_reason":"stop"}],"model":"gpt-4o-mini"}\n\n'
-                    b"data: [DONE]\n\n"
+                    + b"data: " + usage.encode() + b"\n\n"
+                    + b"data: [DONE]\n\n"
                 )
                 return 200, {"Content-Type": "text/event-stream"}, payload
             return 200, {"Content-Type": "application/json"}, json.dumps({
-                "id": "chatcmpl-1", "model": "gpt-4o-mini",
+                "id": "chatcmpl-1", "model": model,
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hello"}}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
             }).encode()
-        if path.startswith("/v1/messages"):
+        if path_only.startswith("/v1/messages"):
             return 200, {"Content-Type": "application/json"}, json.dumps({
                 "id": "msg_1", "model": "claude-sonnet-4-20250514", "stop_reason": "end_turn",
                 "content": [{"type": "text", "text": "hello"}],
@@ -76,13 +90,21 @@ class FakeAPI(ThreadingHTTPServer):
             return 200, {"Content-Type": "application/json"}, json.dumps({
                 "totalTokens": 7,
             }).encode()
-        if "embedContent" in path or "batchEmbedContents" in path or path.startswith("/v1/embeddings"):
-            # Mirror real Gemini embeddings: no usageMetadata on the embed response.
-            if path.startswith("/v1/embeddings"):
-                return 200, {"Content-Type": "application/json"}, json.dumps({
-                    "data": [{"embedding": [0.1, 0.2]}],
-                    "usage": {"prompt_tokens": 4, "total_tokens": 4},
-                }).encode()
+        if (path_only.endswith("/openai/embeddings") or path_only == "/v1/embeddings"
+                or path_only.startswith("/v1/embeddings")):
+            # OpenAI-shaped embeddings. Gemini OpenAI-compat often omits usage; OpenAI includes it.
+            payload = {"object": "list", "data": [{"embedding": [0.1, 0.2], "index": 0}],
+                       "model": "text-embedding-3-small"}
+            if "/openai/" not in path_only:
+                payload["usage"] = {"prompt_tokens": 4, "total_tokens": 4}
+            else:
+                try:
+                    payload["model"] = json.loads(body.decode()).get("model") or "gemini-embedding-001"
+                except (ValueError, UnicodeDecodeError):
+                    payload["model"] = "gemini-embedding-001"
+            return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode()
+        if "embedContent" in path or "batchEmbedContents" in path:
+            # Mirror real Gemini native embeddings: no usageMetadata on the embed response.
             return 200, {"Content-Type": "application/json"}, json.dumps({
                 "embedding": {"values": [0.1, 0.2]},
             }).encode()
@@ -451,7 +473,119 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(infer_route("/v1/messages", {})[0], "anthropic")
         self.assertEqual(infer_route("/v1beta/models/g:generateContent", {})[0], "gemini")
         self.assertEqual(infer_route("/v1/embeddings", {})[0], "openai")
+        self.assertEqual(
+            infer_route("/gemini/v1beta/openai/chat/completions", {}),
+            ("gemini", "/v1beta/openai/chat/completions"),
+        )
+        self.assertEqual(
+            infer_route("/gemini/v1beta/openai/embeddings", {}),
+            ("gemini", "/v1beta/openai/embeddings"),
+        )
         self.assertIsNone(infer_route("/admin", {})[0])
+
+    def test_gemini_openai_compat_chat_records_usage_and_cost(self):
+        """OpenAI SDK pointed at Gemini's OpenAI-compatible endpoint via /gemini prefix."""
+        status, _, body = self.h.request("/gemini/v1beta/openai/chat/completions", {
+            "model": "gemini-3.5-flash-lite",
+            "messages": [{"role": "user", "content": "hi"}],
+        }, headers={
+            "Authorization": f"Bearer {FAKE_GEMINI_KEY}",
+            "x-runactuals-agent": "openai-sdk-gemini",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["usage"]["prompt_tokens"], 10)
+        _method, path, headers, _ = self.h.fake.requests[-1]
+        self.assertEqual(path, "/v1beta/openai/chat/completions")
+        self.assertEqual(headers.get("Authorization"), f"Bearer {FAKE_GEMINI_KEY}")
+        chat = next(s for s in self.h.store.spans()
+                    if s["attributes"].get(c.GEN_AI_OPERATION) == c.OP_CHAT)
+        a = chat["attributes"]
+        self.assertEqual(a[c.GEN_AI_PROVIDER], "gemini")
+        self.assertEqual(a[c.GEN_AI_REQUEST_MODEL], "gemini-3.5-flash-lite")
+        self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 10)
+        self.assertEqual(a[c.GEN_AI_OUTPUT_TOKENS], 20)
+        self.assertEqual(a[c.RA_COST_USD], cost_usd("gemini-3.5-flash-lite", 10, 20))
+        runs = group_runs(self.h.store.spans())
+        self.assertEqual(runs[0].agent, "openai-sdk-gemini")
+        self.assertNotIn(FAKE_GEMINI_KEY, json.dumps(self.h.store.spans()))
+
+    def test_gemini_openai_compat_embeddings_measure_via_count_tokens(self):
+        """OpenAI-compat /embeddings with no usage → countTokens on the embed model."""
+        def handler(method, path, headers, body):
+            if "countTokens" in path:
+                self.assertEqual(
+                    path.split("?")[0],
+                    "/v1beta/models/gemini-embedding-001:countTokens")
+                req = json.loads(body.decode())
+                self.assertEqual(req["contents"][0]["parts"][0]["text"], "hello world")
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "totalTokens": 3,
+                }).encode()
+            if path.split("?")[0].endswith("/openai/embeddings"):
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "object": "list",
+                    "data": [{"embedding": [0.1, 0.2], "index": 0}],
+                    "model": "gemini-embedding-001",
+                }).encode()
+            return 404, {"Content-Type": "application/json"}, b'{"error":"not mocked"}'
+        self.h.fake.handler = handler
+        st, _, body = self.h.request("/gemini/v1beta/openai/embeddings", {
+            "model": "gemini-embedding-001", "input": "hello world",
+        }, headers={
+            "Authorization": f"Bearer {FAKE_GEMINI_KEY}",
+            "x-runactuals-agent": "openai-sdk-gemini",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["data"][0]["embedding"], [0.1, 0.2])
+        emb = wait_spans(
+            self.h.store,
+            lambda s: (s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings"
+                       and s["attributes"].get(c.RA_USAGE_SOURCE) == c.USAGE_MEASURED
+                       and s["attributes"].get(c.GEN_AI_INPUT_TOKENS) == 3),
+        )
+        a = emb["attributes"]
+        self.assertEqual(a[c.GEN_AI_PROVIDER], "gemini")
+        self.assertEqual(a[c.GEN_AI_REQUEST_MODEL], "gemini-embedding-001")
+        self.assertEqual(a[c.RA_COST_USD], cost_usd("gemini-embedding-001", 3, 0))
+        count_calls = [r for r in self.h.fake.requests if "countTokens" in r[1]]
+        self.assertEqual(len(count_calls), 1)
+        forwarded = {k.lower(): v for k, v in count_calls[0][2].items()}
+        # Native countTokens needs x-goog-api-key; Bearer from OpenAI SDK is remapped.
+        self.assertEqual(forwarded.get("x-goog-api-key"), FAKE_GEMINI_KEY)
+        self.assertNotIn("authorization", forwarded)
+        self.assertNotIn(FAKE_GEMINI_KEY, json.dumps(self.h.store.spans()))
+
+    def test_openai_compat_embedding_helpers(self):
+        self.assertEqual(
+            embedding_contents({"input": "ab"}),
+            [{"parts": [{"text": "ab"}]}],
+        )
+        self.assertEqual(
+            embedding_contents({"input": ["a", "b"]}),
+            [{"parts": [{"text": "a"}]}, {"parts": [{"text": "b"}]}],
+        )
+        self.assertEqual(
+            gemini_count_tokens_path("/v1beta/openai/embeddings", "gemini-embedding-001"),
+            "/v1beta/models/gemini-embedding-001:countTokens",
+        )
+        self.assertEqual(
+            gemini_count_tokens_path(
+                "/v1beta/openai/embeddings?key=SECRET", "models/gemini-embedding-001"),
+            "/v1beta/models/gemini-embedding-001:countTokens?key=SECRET",
+        )
+        self.assertIsNone(gemini_count_tokens_path("/v1beta/openai/embeddings"))
+        remapped = count_tokens_headers(
+            "/v1beta/openai/embeddings",
+            {"Authorization": f"Bearer {FAKE_GEMINI_KEY}", "Accept": "application/json"},
+        )
+        self.assertEqual(remapped.get("x-goog-api-key"), FAKE_GEMINI_KEY)
+        self.assertNotIn("Authorization", remapped)
+        native = count_tokens_headers(
+            "/v1beta/models/gemini-embedding-001:embedContent",
+            {"Authorization": f"Bearer {FAKE_GEMINI_KEY}"},
+        )
+        self.assertEqual(native.get("Authorization"), f"Bearer {FAKE_GEMINI_KEY}")
+        self.assertNotIn("x-goog-api-key", native)
 
 
 if __name__ == "__main__":
