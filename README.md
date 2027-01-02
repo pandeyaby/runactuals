@@ -307,7 +307,14 @@ export OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
 # Google GenAI (Gemini API):
 #   client = genai.Client(http_options={"base_url": "http://127.0.0.1:8787/gemini"})
+# OpenAI Python SDK → Gemini OpenAI-compatible API
+#   (https://ai.google.dev/gemini-api/docs/openai):
+#   OpenAI(base_url="http://127.0.0.1:8787/gemini/v1beta/openai/")
 ```
+
+Drop-in script + install/run steps:
+[`examples/openai_sdk_gemini.py`](examples/openai_sdk_gemini.py) and
+[`examples/README.md`](examples/README.md).
 
 Paths the proxy accepts:
 
@@ -315,7 +322,7 @@ Paths the proxy accepts:
 |---|---|---|
 | `/openai/...` | `https://api.openai.com` | `http://127.0.0.1:8787/openai/v1` |
 | `/anthropic/...` | `https://api.anthropic.com` | `http://127.0.0.1:8787/anthropic` |
-| `/gemini/...` | `https://generativelanguage.googleapis.com` | `http://127.0.0.1:8787/gemini` |
+| `/gemini/...` | `https://generativelanguage.googleapis.com` | `http://127.0.0.1:8787/gemini` (native GenAI) or `…/gemini/v1beta/openai/` ([OpenAI-compatible](https://ai.google.dev/gemini-api/docs/openai)) |
 | `/mcp/...` | none (set `--mcp-upstream`) | your MCP streamable-HTTP client |
 | `/v1/chat/completions`, `/v1/embeddings`, `/v1/responses` | OpenAI upstream | `http://127.0.0.1:8787/v1` |
 | `/v1/messages` | Anthropic upstream | |
@@ -346,13 +353,14 @@ Usage details that matter on real traffic:
   (gzip, deflate), so brotli/zstd are dropped from `Accept-Encoding`.
 - Gemini thinking tokens (`thoughtsTokenCount`) are counted as output, since
   they're billed as output.
-- Gemini `embedContent` / `batchEmbedContents` responses carry no usage. The
-  proxy calls `models.countTokens` on the same embedding model (free GetTokens;
-  supports `gemini-embedding-001` and other embed models on the Developer API)
-  after the client response, using the client's API key without storing it.
-  Spans are marked `runactuals.usage.source = "measured"` and cost uses that
-  count. If counting fails, input tokens fall back to 4 characters per token
-  with `runactuals.usage.source = "estimated"` and
+- Gemini `embedContent` / `batchEmbedContents` responses carry no usage, and
+  OpenAI-compatible `/v1beta/openai/embeddings` responses often omit usage too.
+  The proxy calls `models.countTokens` on the same embedding model (free
+  GetTokens; supports `gemini-embedding-001` and other embed models on the
+  Developer API) after the client response, using the client's API key without
+  storing it. Spans are marked `runactuals.usage.source = "measured"` and cost
+  uses that count. If counting fails, input tokens fall back to 4 characters
+  per token with `runactuals.usage.source = "estimated"` and
   `runactuals.usage.estimated = "chars/4"`.
 - Reports, the dashboard, and `/api/report` expose `embedding_cost_source` as
   `measured`, `estimated`, or `mixed` when a run set includes embedding spans.

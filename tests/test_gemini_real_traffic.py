@@ -131,6 +131,10 @@ class GeminiUsageTest(unittest.TestCase):
             gemini_count_tokens_path("/v1beta/models/text-embedding-004:batchEmbedContents"),
             "/v1beta/models/text-embedding-004:countTokens")
         self.assertIsNone(gemini_count_tokens_path("/v1beta/models/gemini-2.0-flash:generateContent"))
+        self.assertEqual(
+            gemini_count_tokens_path("/v1beta/openai/embeddings", "gemini-embedding-001"),
+            "/v1beta/models/gemini-embedding-001:countTokens")
+        self.assertIsNone(gemini_count_tokens_path("/v1beta/openai/embeddings"))
 
     def test_no_usage_on_chat_is_unknown_not_zero(self):
         a = child(spans_for("/v1beta/models/gemini-3.1-flash-lite:generateContent", {},

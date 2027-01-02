@@ -5,6 +5,9 @@ Point an SDK at this process instead of the provider:
     OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1
     ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
     # Google GenAI: Client(http_options={"base_url": "http://127.0.0.1:8787/gemini"})
+    # OpenAI Python SDK → Gemini OpenAI-compatible API
+    #   (https://ai.google.dev/gemini-api/docs/openai):
+    #   OpenAI(base_url="http://127.0.0.1:8787/gemini/v1beta/openai/")
 
 The proxy forwards to the real upstream, then writes a chat/embeddings span
 (model, tokens, latency, price-table cost, redacted metadata). API keys are
@@ -110,7 +113,7 @@ def request_text_chars(req: dict) -> int:
 
 
 def embedding_contents(req: dict) -> list[dict]:
-    """Content objects from an embedContent / batchEmbedContents request body."""
+    """Content objects from Gemini native or OpenAI-compatible embedding bodies."""
     out: list[dict] = []
     content = req.get("content")
     if isinstance(content, dict):
@@ -118,19 +121,50 @@ def embedding_contents(req: dict) -> list[dict]:
     for r in req.get("requests") or []:
         if isinstance(r, dict) and isinstance(r.get("content"), dict):
             out.append(r["content"])
+    # OpenAI-compatible: {"input": "text"} or {"input": ["a", "b"]}
+    inp = req.get("input")
+    if isinstance(inp, str):
+        out.append({"parts": [{"text": inp}]})
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                out.append({"parts": [{"text": item}]})
     return out
 
 
-def gemini_count_tokens_path(path: str) -> str | None:
-    """Map an embedContent / batchEmbedContents path to models.countTokens."""
+def _gemini_api_version(path_only: str) -> str:
+    """Return the Gemini API version segment (default v1beta) from a path."""
+    parts = [p for p in path_only.split("/") if p]
+    for i, part in enumerate(parts):
+        if part.lower() == "openai" and i > 0:
+            return parts[i - 1]
+        if part.lower() == "models" and i > 0:
+            return parts[i - 1]
+    return "v1beta"
+
+
+def gemini_count_tokens_path(path: str, model: str | None = None) -> str | None:
+    """Map a Gemini embedding path to models.countTokens.
+
+    Handles native ``:embedContent`` / ``:batchEmbedContents`` paths and the
+    OpenAI-compatible ``/v1beta/openai/embeddings`` path (model from the body).
+    """
     path_only, _, query = path.partition("?")
-    if ":" not in path_only:
-        return None
-    base, _, action = path_only.rpartition(":")
-    if action.lower() not in ("embedcontent", "batchembedcontents"):
-        return None
-    out = f"{base}:countTokens"
-    return out + (f"?{query}" if query else "")
+    if ":" in path_only:
+        base, _, action = path_only.rpartition(":")
+        if action.lower() in ("embedcontent", "batchembedcontents"):
+            out = f"{base}:countTokens"
+            return out + (f"?{query}" if query else "")
+    lower = path_only.lower()
+    if "/openai/" in lower and "/embeddings" in lower:
+        name = (model or "").strip()
+        if name.startswith("models/"):
+            name = name.split("/", 1)[-1]
+        if not name:
+            return None
+        out = f"/{_gemini_api_version(path_only)}/models/{name}:countTokens"
+        return out + (f"?{query}" if query else "")
+    return None
 
 
 def parse_total_tokens(payloads: list[dict]) -> int | None:
@@ -153,11 +187,15 @@ def measure_gemini_embedding_tokens(origin: str, path: str, headers: dict[str, s
     Forwards the same client API key (query ``key`` / ``x-goog-api-key`` / Authorization)
     and never logs it. Returns ``totalTokens`` or ``None`` if measurement fails.
     ``countTokens`` is free (Billing FAQ ``GetTokens``) and supports embedding models
-    such as ``gemini-embedding-001`` on the Gemini Developer API.
+    such as ``gemini-embedding-001`` on the Gemini Developer API, including traffic
+    that arrived via the OpenAI-compatible ``/v1beta/openai/embeddings`` path.
     """
-    ct_path = gemini_count_tokens_path(path)
     req = _json(request_body) or {}
     contents = embedding_contents(req)
+    model = req.get("model") or model_from_path(path) or ""
+    if isinstance(model, str) and model.startswith("models/"):
+        model = model.split("/", 1)[-1]
+    ct_path = gemini_count_tokens_path(path, model if isinstance(model, str) else None)
     if not ct_path or not contents:
         return None
     body = json.dumps({"contents": contents}).encode()
