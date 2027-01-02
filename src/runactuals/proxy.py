@@ -174,6 +174,39 @@ def measure_gemini_embedding_tokens(origin: str, path: str, headers: dict[str, s
     return parse_total_tokens(_iter_json_dicts(decoded))
 
 
+def apply_measured_embedding_tokens(spans: list[dict], tokens: int) -> bool:
+    """Upgrade provisional estimated embedding spans to measured counts (same span ids)."""
+    changed = False
+    for s in spans:
+        attrs = s.get("attributes") or {}
+        if attrs.get(c.GEN_AI_OPERATION) != "embeddings":
+            continue
+        if attrs.get(c.RA_USAGE_SOURCE) == c.USAGE_MEASURED and not attrs.get(c.RA_USAGE_ESTIMATED):
+            continue
+        model = attrs.get(c.GEN_AI_REQUEST_MODEL)
+        attrs[c.GEN_AI_INPUT_TOKENS] = int(tokens)
+        attrs[c.RA_USAGE_SOURCE] = c.USAGE_MEASURED
+        attrs.pop(c.RA_USAGE_ESTIMATED, None)
+        usd = cost_usd(model, int(tokens), 0)
+        if usd is not None:
+            attrs[c.RA_COST_USD] = usd
+            attrs.pop("runactuals.cost.unknown_model", None)
+            attrs.pop("runactuals.cost.no_usage", None)
+        s["attributes"] = attrs
+        changed = True
+    if changed:
+        # Keep invoke_agent root cost in sync when it was minted for this call.
+        for s in spans:
+            attrs = s.get("attributes") or {}
+            if attrs.get(c.GEN_AI_OPERATION) == c.OP_INVOKE_AGENT:
+                child = next((x for x in spans
+                              if (x.get("attributes") or {}).get(c.GEN_AI_OPERATION) == "embeddings"), None)
+                if child and c.RA_COST_USD in (child.get("attributes") or {}):
+                    attrs[c.RA_COST_USD] = child["attributes"][c.RA_COST_USD]
+                    s["attributes"] = attrs
+    return changed
+
+
 def _json(body: bytes | str | None) -> dict | None:
     if body is None:
         return None
@@ -581,21 +614,41 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 continue
             extra[k] = v
 
-        # For Gemini embeddings without usage: start countTokens, respond to the client,
-        # then finish measuring and record. countTokens never sits on the client path.
-        # Other calls keep record-then-respond so spans are durable before the handler ends.
+        # Gemini embeddings without usage: persist a provisional (estimated) span first so a
+        # client disconnect or process exit during countTokens cannot drop the call, respond
+        # without waiting on countTokens, then upgrade the same span ids when measurement
+        # succeeds. Other calls keep record-then-respond.
         measured: list[int | None] = [None]
         measure_thread = None
         needs_measure = self._needs_embedding_measure(
             provider, up_path, status, resp_headers, resp_body)
+        spans: list[dict] | None = None
         if needs_measure:
             def _measure(origin=origin, up_path=up_path, headers=headers, body=body):
                 measured[0] = measure_gemini_embedding_tokens(
                     origin, up_path, headers, body, self.server.timeout)
             measure_thread = threading.Thread(target=_measure, daemon=True)
             measure_thread.start()
-            self._send(status, resp_body, ctype, extra)
+            try:
+                spans = build_spans(
+                    provider, method, up_path, headers, body, status, resp_headers, resp_body,
+                    start_ns, end_ns, self.server.agent, embedding_tokens=None)
+                self.server.writer.write(spans)
+            except Exception:
+                log.exception("failed to record %s %s", method, redact_path_and_query(self.path))
+            try:
+                self._send(status, resp_body, ctype, extra)
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                log.warning("client disconnected during embed response: %s", exc)
             measure_thread.join(timeout=self.server.timeout)
+            if spans is not None and measured[0] is not None:
+                try:
+                    if apply_measured_embedding_tokens(spans, measured[0]):
+                        self.server.writer.write(spans)
+                except Exception:
+                    log.exception("failed to update measured embed %s",
+                                  redact_path_and_query(self.path))
+            return
 
         try:
             if provider == "mcp":
@@ -606,13 +659,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             else:
                 spans = build_spans(
                     provider, method, up_path, headers, body, status, resp_headers, resp_body,
-                    start_ns, end_ns, self.server.agent, embedding_tokens=measured[0])
+                    start_ns, end_ns, self.server.agent)
             self.server.writer.write(spans)
         except Exception:
             log.exception("failed to record %s %s", method, redact_path_and_query(self.path))
-
-        if not needs_measure:
-            self._send(status, resp_body, ctype, extra)
+        self._send(status, resp_body, ctype, extra)
 
 
 def serve_proxy(writer: SpanWriter, host: str = "127.0.0.1", port: int = 8787,

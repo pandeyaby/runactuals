@@ -15,7 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from runactuals import conventions as c
 from runactuals.model import group_runs
 from runactuals.prices import cost_usd
-from runactuals.proxy import build_spans, infer_route, serve_proxy, sse_payloads, upstream_url
+from runactuals.proxy import (apply_measured_embedding_tokens, build_spans, infer_route,
+                              serve_proxy, sse_payloads, upstream_url)
 from runactuals.record import SpanWriter
 from runactuals.redact import REDACTED
 from runactuals.store import Store
@@ -336,6 +337,10 @@ class ProxyTest(unittest.TestCase):
             )
             result["status"] = st
             result["body"] = body
+            # Provisional estimated span is written before the response returns.
+            emb = wait_spans(self.h.store,
+                             lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+            result["provisional_source"] = emb["attributes"].get(c.RA_USAGE_SOURCE)
             client_done.set()
 
         t = threading.Thread(target=client)
@@ -344,11 +349,31 @@ class ProxyTest(unittest.TestCase):
         t.join(5.0)
         self.assertFalse(t.is_alive())
         self.assertEqual(result.get("status"), 200)
+        self.assertEqual(result.get("provisional_source"), c.USAGE_ESTIMATED)
         self.assertTrue(client_finished_first.is_set(),
                         "client response was delayed until countTokens finished")
-        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        emb = wait_spans(
+            self.h.store,
+            lambda s: (s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings"
+                       and s["attributes"].get(c.RA_USAGE_SOURCE) == c.USAGE_MEASURED),
+        )
         self.assertEqual(emb["attributes"][c.GEN_AI_INPUT_TOKENS], 3)
         self.assertEqual(emb["attributes"][c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
+
+    def test_apply_measured_embedding_tokens_upgrades_estimate(self):
+        spans = build_spans(
+            "gemini", "POST", "/v1beta/models/gemini-embedding-001:embedContent",
+            {}, json.dumps({"content": {"parts": [{"text": "abcd" * 25}]}}).encode(),
+            200, {"Content-Type": "application/json"},
+            json.dumps({"embedding": {"values": [0.1]}}).encode(),
+            0, 1, "bot")
+        emb = next(s for s in spans if s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        self.assertEqual(emb["attributes"][c.RA_USAGE_SOURCE], c.USAGE_ESTIMATED)
+        self.assertTrue(apply_measured_embedding_tokens(spans, 11))
+        self.assertEqual(emb["attributes"][c.GEN_AI_INPUT_TOKENS], 11)
+        self.assertEqual(emb["attributes"][c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
+        self.assertNotIn(c.RA_USAGE_ESTIMATED, emb["attributes"])
+        self.assertEqual(emb["attributes"][c.RA_COST_USD], cost_usd("gemini-embedding-001", 11, 0))
 
     def test_traceparent_attaches_without_new_root(self):
         trace = "ab" * 16
