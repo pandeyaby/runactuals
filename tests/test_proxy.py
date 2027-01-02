@@ -237,7 +237,11 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(gem["attributes"][c.GEN_AI_OUTPUT_TOKENS], 3)
         self.assertEqual(gem["attributes"][c.RA_COST_USD], cost_usd("gemini-2.0-flash", 2, 3))
         self.assertIn(f"key={REDACTED}", gem["attributes"]["url.path"])
-        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_REQUEST_MODEL) == "text-embedding-004")
+        emb = wait_spans(
+            self.h.store,
+            lambda s: (s["attributes"].get(c.GEN_AI_REQUEST_MODEL) == "text-embedding-004"
+                       and s["attributes"].get(c.RA_USAGE_SOURCE) == c.USAGE_MEASURED),
+        )
         self.assertEqual(emb["attributes"][c.GEN_AI_OPERATION], "embeddings")
         # Measured via free models.countTokens (embed response has no usageMetadata).
         self.assertEqual(emb["attributes"][c.GEN_AI_INPUT_TOKENS], 7)
@@ -298,7 +302,12 @@ class ProxyTest(unittest.TestCase):
             headers={"x-goog-api-key": FAKE_GEMINI_KEY},
         )
         self.assertEqual(st, 200)
-        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        emb = wait_spans(
+            self.h.store,
+            lambda s: (s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings"
+                       and s["attributes"].get(c.RA_USAGE_SOURCE) == c.USAGE_MEASURED
+                       and s["attributes"].get(c.GEN_AI_INPUT_TOKENS) == 42),
+        )
         a = emb["attributes"]
         self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 42)
         self.assertEqual(a[c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
@@ -374,6 +383,26 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(emb["attributes"][c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
         self.assertNotIn(c.RA_USAGE_ESTIMATED, emb["attributes"])
         self.assertEqual(emb["attributes"][c.RA_COST_USD], cost_usd("gemini-embedding-001", 11, 0))
+
+    def test_span_writer_export_false_skips_otlp(self):
+        exports: list = []
+
+        class FakeRecorder:
+            def export(self, spans):
+                exports.extend(spans)
+
+        writer = SpanWriter(store=self.h.store, service_name="test-proxy")
+        writer.recorder = FakeRecorder()
+        spans = build_spans(
+            "gemini", "POST", "/v1beta/models/gemini-embedding-001:embedContent",
+            {}, json.dumps({"content": {"parts": [{"text": "hi"}]}}).encode(),
+            200, {"Content-Type": "application/json"},
+            json.dumps({"embedding": {"values": [0.1]}}).encode(),
+            0, 1, "bot")
+        writer.write(spans, export=False)
+        self.assertEqual(exports, [])
+        writer.write(spans, export=True)
+        self.assertEqual(len(exports), len(spans))
 
     def test_traceparent_attaches_without_new_root(self):
         trace = "ab" * 16

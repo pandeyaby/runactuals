@@ -633,7 +633,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 spans = build_spans(
                     provider, method, up_path, headers, body, status, resp_headers, resp_body,
                     start_ns, end_ns, self.server.agent, embedding_tokens=None)
-                self.server.writer.write(spans)
+                # Store-only: OTLP does not upsert by span id, so export once after measure.
+                self.server.writer.write(spans, export=False)
             except Exception:
                 log.exception("failed to record %s %s", method, redact_path_and_query(self.path))
             try:
@@ -641,12 +642,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 log.warning("client disconnected during embed response: %s", exc)
             measure_thread.join(timeout=self.server.timeout)
-            if spans is not None and measured[0] is not None:
+            if spans is not None:
                 try:
-                    if apply_measured_embedding_tokens(spans, measured[0]):
-                        self.server.writer.write(spans)
+                    if measured[0] is not None:
+                        apply_measured_embedding_tokens(spans, measured[0])
+                    # Final write: store upsert + single OTLP export (measured or estimated).
+                    self.server.writer.write(spans, export=True)
                 except Exception:
-                    log.exception("failed to update measured embed %s",
+                    log.exception("failed to finalize embed %s",
                                   redact_path_and_query(self.path))
             return
 

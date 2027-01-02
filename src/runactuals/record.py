@@ -78,7 +78,9 @@ class SpanWriter:
         self.recorder = Recorder(endpoint, service_name=service_name,
                                  headers=headers, resource=resource) if endpoint else None
 
-    def write(self, spans: list[dict]) -> None:
+    def write(self, spans: list[dict], *, export: bool = True) -> None:
+        """Persist spans. Set ``export=False`` to update the store without OTLP export
+        (used for provisional embedding estimates that will be finalized once)."""
         if not spans:
             return
         filled = []
@@ -90,7 +92,7 @@ class SpanWriter:
             filled.append(item)
         if self.store is not None:
             self.store.add_spans(filled)
-        if self.recorder is not None:
+        if export and self.recorder is not None:
             self.recorder.export([to_otlp_span(s) for s in filled])
 
 
