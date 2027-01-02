@@ -19,15 +19,35 @@ def load_config(path: str) -> dict:
         return tomllib.load(f)
 
 
+def cancelled_only_refutation(prev: dict) -> bool:
+    """True when stored evidence was refuted solely because CI was cancelled.
+
+    Safe to re-check without a full ``--recheck``: cancelled is inconclusive, not
+    a real failure. Detects from ``details.ci`` when present, else from summary.
+    """
+    if prev.get("status") != "refuted":
+        return False
+    rows = (prev.get("details") or {}).get("ci") or []
+    if rows:
+        completed = [r for r in rows if r.get("status") == "completed"]
+        if not completed:
+            return False
+        conclusions = {r.get("conclusion") for r in completed}
+        return bool(conclusions) and conclusions <= {"cancelled"}
+    summary = (prev.get("summary") or "").lower()
+    return "cancelled" in summary and "ci " in summary
+
+
 def verify_runs(store: Store, config: dict, recheck: bool = False,
                 limit: int | None = None, **adapter_kwargs) -> list[dict]:
     """Check runs whose agent has evidence configured. Incremental and idempotent.
 
     Skips runs that already have a final ``verified`` / ``refuted`` evidence row
-    (unless ``recheck``). Re-checks ``pending`` / ``unknown``. Stops when
-    ``limit`` checks have been recorded. On GitHub rate-limit exhaustion, records
-    ``pending`` for the current and remaining eligible runs and returns without
-    marking them failed.
+    (unless ``recheck``). Re-checks ``pending`` / ``unknown``, and also re-checks
+    ``refuted`` rows that were caused solely by cancelled CI (inconclusive).
+    Stops when ``limit`` checks have been recorded. On GitHub rate-limit
+    exhaustion, records ``pending`` for the current and remaining eligible runs
+    and returns without marking them failed.
     """
     agents = {a["name"]: a for a in config.get("agents", [])}
     latest = store.latest_evidence()
@@ -48,7 +68,8 @@ def verify_runs(store: Store, config: dict, recheck: bool = False,
         for adapter in adapters[run.agent]:
             prev = latest.get(run.trace_id, {}).get(adapter.name)
             if prev and prev["status"] in FINAL and not recheck:
-                continue
+                if not cancelled_only_refutation(prev):
+                    continue
             # Skip adapters that would return None (e.g. claims_only with no claim)
             # so a rate-limit stop cannot invent pending rows for them.
             applies = getattr(adapter, "applies", None)

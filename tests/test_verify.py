@@ -10,7 +10,7 @@ from unittest import mock
 from runactuals import conventions as c
 from runactuals.adapters.github import RateLimited, default_fetch
 from runactuals.store import Store
-from runactuals.verify import verify_runs
+from runactuals.verify import cancelled_only_refutation, verify_runs
 
 from helpers import root, span
 from test_github_adapter import FakeGitHub, adapter, ci, run
@@ -230,6 +230,77 @@ class ClaimsOnlyRateLimitTest(unittest.TestCase):
         latest = self.store.latest_evidence()
         self.assertIn("with", latest)
         self.assertNotIn("skip", latest)
+
+    def test_claims_only_off_config_branch_claim_is_not_skipped(self):
+        # Claim on main while evidence branch is visual-draft must still be checked.
+        self.store.add_spans([
+            root(trace="mainclaim", agent="bot", claimed="succeeded", start=1 * S, end=2 * S),
+            span(trace="mainclaim", start=1 * S + 5, **{
+                c.RA_CLAIM_KIND: "git_commit",
+                c.VCS_REF_HEAD_NAME: "main",
+                c.VCS_REF_HEAD_REVISION: "2b2a0758",
+            }),
+        ])
+        fake = FakeGitHub(ci={"2b2a0758": [ci("success", name="CI")]}, on_branch={"2b2a0758"})
+        rows = verify_runs(self.store, self.config, fetch=fake, now=lambda: 1_800_000_000)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["trace_id"], "mainclaim")
+        self.assertEqual(rows[0]["status"], "verified")
+
+
+class CancelledRecheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(f"{self.tmp.name}/ra.db")
+        self.config = {"agents": [{"name": "bot", "evidence": {
+            "adapter": "github_commit_ci", "repo": "o/r", "branch": "visual-draft",
+            "workflows": ["validate"], "grace_minutes": 45}}]}
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_cancelled_only_refutation_helper(self):
+        self.assertTrue(cancelled_only_refutation({
+            "status": "refuted",
+            "summary": "commit c1 on visual-draft; CI validate cancelled (run 1)",
+            "details": {"ci": [{"status": "completed", "conclusion": "cancelled"}]},
+        }))
+        self.assertFalse(cancelled_only_refutation({
+            "status": "refuted",
+            "summary": "CI validate failure (run 1)",
+            "details": {"ci": [{"status": "completed", "conclusion": "failure"}]},
+        }))
+        self.assertTrue(cancelled_only_refutation({
+            "status": "refuted",
+            "summary": "commit x on visual-draft; CI validate cancelled (run 9)",
+            "details": {},
+        }))
+
+    def test_stale_cancelled_refutation_is_rechecked_without_flag(self):
+        _claimed_run(self.store, "t1", "bot", "c1", 1 * S, 2 * S)
+        self.store.add_evidence(
+            "t1", "github_commit_ci", "refuted",
+            "commit c1 on visual-draft; CI validate cancelled (run 48080493286)",
+            "u/48080493286",
+            {"ci": [{"id": 48080493286, "name": "validate", "status": "completed",
+                     "conclusion": "cancelled"}]})
+        # Without --recheck, a normal failure stays skipped...
+        self.store.add_spans([root(trace="fail", agent="bot", claimed="succeeded",
+                                   start=3 * S, end=4 * S)])
+        self.store.add_evidence(
+            "fail", "github_commit_ci", "refuted",
+            "CI validate failure (run 2)", "",
+            {"ci": [{"id": 2, "name": "validate", "status": "completed", "conclusion": "failure"}]})
+
+        fake = FakeGitHub(ci={"c1": [ci("cancelled", name="validate", id=48080493286)]},
+                          on_branch={"c1"})
+        rows = verify_runs(self.store, self.config, fetch=fake, now=lambda: 1_800_000_000)
+        self.assertEqual([r["trace_id"] for r in rows], ["t1"])
+        self.assertEqual(rows[0]["status"], "unknown")
+        latest = self.store.latest_evidence()
+        self.assertEqual(latest["t1"]["github_commit_ci"]["status"], "unknown")
+        self.assertEqual(latest["fail"]["github_commit_ci"]["status"], "refuted")
 
 
 if __name__ == "__main__":

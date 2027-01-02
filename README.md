@@ -202,16 +202,17 @@ workflows = ["CI"]
 grace_minutes = 45
 ```
 
-**`github_commit_ci`** verifies that a commit landed on `branch` and that its GitHub
-Actions runs finished green. If the run claimed a SHA, the adapter checks that the SHA
-is on the branch. If the run didn't claim one (the usual case when a run gets killed),
-it looks for a matching commit inside the run's time window plus `grace_minutes`.
+**`github_commit_ci`** verifies that a commit landed on a branch and that its GitHub
+Actions runs finished green. If the run claimed a SHA, the adapter checks that SHA on
+the branch the claim named (falling back to the configured `branch`). If the run didn't
+claim one (the usual case when a run gets killed), it looks for a matching commit on the
+configured `branch` inside the run's time window plus `grace_minutes`.
 Results:
 
 - `verified`: the commit is on the branch and CI is green.
 - `refuted`: no commit was found after the grace window, the commit isn't on the branch, or CI failed.
 - `pending`: CI is still running, or the window is still open.
-- `unknown`: the API call failed.
+- `unknown`: the API call failed, or the latest CI attempt was **cancelled** (inconclusive — not counted as a false success). A later rerun of the same workflow on the same commit is preferred when one exists.
 
 GitHub Actions runs only on the pushed head, not on every commit in a push. So the
 CI verdict comes from the newest commit in the run's window, at or after the matched
@@ -227,13 +228,18 @@ commit, that has a workflow run. That's the run's final state. Auth options:
 
 For agents whose normal output isn't a commit (evals, indexers), set
 `claims_only = true`: only runs that claim a commit are checked, instead of every
-run without one being refuted.
+run without one being refuted. A run that claims a commit on a branch other than
+the configured `branch` is still checked on the claimed branch (never silently
+skipped).
 
 `verify` is incremental: it skips runs that already have a final `verified` /
-`refuted` evidence row and re-checks `pending` ones. Pass `--limit N` to bound a
-pass. `serve --verify-config PATH --verify-every MINUTES` runs that same
-incremental verify in a background thread (errors are logged; ingest keeps
-serving). `--config` remains an alias for `--verify-config`.
+`refuted` evidence row and re-checks `pending` / `unknown` ones. Rows that were
+`refuted` solely because CI was cancelled are also re-checked automatically (so
+stored false successes from that case can heal without a full `--recheck`).
+Pass `--recheck` to re-check every final row, or `--limit N` to bound a pass.
+`serve --verify-config PATH --verify-every MINUTES` runs that same incremental
+verify in a background thread (errors are logged; ingest keeps serving).
+`--config` remains an alias for `--verify-config`.
 
 From a repo checkout (the `examples/` configs are not shipped in the PyPI wheel):
 

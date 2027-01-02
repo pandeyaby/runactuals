@@ -22,6 +22,11 @@ class OutcomeTest(unittest.TestCase):
         [run] = group_runs([root(claimed="succeeded")])
         self.assertEqual(outcome(run, ev("refuted")).mismatch, FALSE_SUCCESS)
 
+    def test_cancelled_unknown_is_not_false_success(self):
+        [run] = group_runs([root(claimed="succeeded")])
+        o = outcome(run, ev("unknown"))
+        self.assertEqual((o.actual, o.mismatch), ("pending", None))
+
     def test_no_evidence_is_unverified_not_trusted(self):
         [run] = group_runs([root(claimed="succeeded")])
         o = outcome(run, None)

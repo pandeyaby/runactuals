@@ -35,6 +35,9 @@ from .. import conventions as c
 from .base import Evidence
 
 OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+# Cancelled is not success and not failure: a later rerun of the same workflow may
+# still decide the claim. With no decisive later attempt, treat as inconclusive.
+INCONCLUSIVE_CONCLUSIONS = {"cancelled"}
 AUTH_OPTIONS = ("token", "gh", "none")
 
 Fetch = Callable[[str], object]
@@ -170,12 +173,29 @@ class GitHubCommitCI:
         self._sha_cache: dict[str, str] = {}
 
     # -- helpers
-    def _claimed_sha(self, run) -> str | None:
+    def _has_commit_claim(self, run) -> bool:
+        return any(s["attributes"].get(c.VCS_REF_HEAD_REVISION) for s in run.claims)
+
+    def _claim(self, run) -> tuple[str, str] | None:
+        """Return ``(sha, branch)`` for a git commit claim.
+
+        Prefers a claim on the configured branch. Otherwise uses the first claim's
+        own branch so ``claims_only`` runs are never silently skipped when they
+        named a different branch (e.g. ``main`` instead of ``visual-draft``).
+        """
+        fallback: tuple[str, str] | None = None
         for s in run.claims:
             a = s["attributes"]
-            if a.get(c.VCS_REF_HEAD_REVISION) and a.get(c.VCS_REF_HEAD_NAME, self.branch) == self.branch:
-                return str(a[c.VCS_REF_HEAD_REVISION])
-        return None
+            rev = a.get(c.VCS_REF_HEAD_REVISION)
+            if not rev:
+                continue
+            branch = str(a.get(c.VCS_REF_HEAD_NAME) or self.branch)
+            pair = (str(rev), branch)
+            if branch == self.branch:
+                return pair
+            if fallback is None:
+                fallback = pair
+        return fallback
 
     def _resolve_sha(self, sha: str) -> str:
         """Expand an abbreviated SHA; Actions ``head_sha`` needs the full 40 chars."""
@@ -188,9 +208,10 @@ class GitHubCommitCI:
         self._sha_cache[sha] = full
         return full
 
-    def _window_commits(self, run) -> list[dict]:
+    def _window_commits(self, run, branch: str | None = None) -> list[dict]:
         """Commits on the branch during the run plus grace, newest first."""
-        q = urllib.parse.urlencode({"sha": self.branch, "since": _iso(run.start_ns),
+        branch = branch or self.branch
+        q = urllib.parse.urlencode({"sha": branch, "since": _iso(run.start_ns),
                                     "until": _iso(run.end_ns + self.grace_ns), "per_page": 100})
         return list(self.fetch(f"/repos/{self.repo}/commits?{q}") or [])
 
@@ -198,8 +219,9 @@ class GitHubCommitCI:
         msg = (cm.get("commit") or {}).get("message", "")
         return not self.message_re or bool(self.message_re.search(msg))
 
-    def _on_branch(self, sha: str) -> bool:
-        cmp = self.fetch(f"/repos/{self.repo}/compare/{urllib.parse.quote(self.branch)}...{sha}") or {}
+    def _on_branch(self, sha: str, branch: str | None = None) -> bool:
+        branch = branch or self.branch
+        cmp = self.fetch(f"/repos/{self.repo}/compare/{urllib.parse.quote(branch)}...{sha}") or {}
         return cmp.get("status") in ("identical", "behind")
 
     def _ci(self, sha: str) -> list[dict]:
@@ -238,7 +260,8 @@ class GitHubCommitCI:
 
     def applies(self, run) -> bool:
         """True when this adapter has something to check for ``run`` (no API calls)."""
-        if self.claims_only and not self._claimed_sha(run):
+        # Any commit claim counts, including one naming a branch other than config.
+        if self.claims_only and not self._has_commit_claim(run):
             return False
         return True
 
@@ -256,47 +279,63 @@ class GitHubCommitCI:
 
     def _check(self, run) -> Evidence:
         window_closed = self.now() * 1e9 > run.end_ns + self.grace_ns
-        window = self._window_commits(run)
-        matched = [cm for cm in window if self._matches(cm)]
-        sha = self._claimed_sha(run)
+        claim = self._claim(run)
         source = "claimed"
-        if sha:
-            if not self._on_branch(sha):
+        check_branch = self.branch
+        if claim:
+            sha, check_branch = claim
+            window = self._window_commits(run, branch=check_branch)
+            matched = [cm for cm in window if self._matches(cm)]
+            if not self._on_branch(sha, branch=check_branch):
                 return Evidence(self.name, "refuted",
-                                f"claimed commit {sha[:8]} is not on {self.branch}",
-                                details={"sha": sha, "source": source})
+                                f"claimed commit {sha[:8]} is not on {check_branch}",
+                                details={"sha": sha, "source": source, "branch": check_branch,
+                                         "configured_branch": self.branch})
             sha = self._resolve_sha(sha)
         else:
             source = "found in run window"
+            window = self._window_commits(run)
+            matched = [cm for cm in window if self._matches(cm)]
             if not matched:
                 status = "refuted" if window_closed else "pending"
                 return Evidence(self.name, status,
                                 f"no matching commit on {self.branch} during the run",
-                                details={"source": source, "window_commits": len(window)})
+                                details={"source": source, "window_commits": len(window),
+                                         "branch": self.branch})
             sha = matched[0]["sha"]
         ci_sha, ci = self._ci_for(sha, window)
         n = len(matched)
         what = f"{n} matching commits, newest {sha[:8]}" if n > 1 else f"commit {sha[:8]}"
         via = "" if ci_sha == sha else f" via pushed head {ci_sha[:8]}"
         commit_url = f"https://github.com/{self.repo}/commit/{sha}"
-        details = {"sha": sha, "ci_sha": ci_sha, "source": source, "branch": self.branch,
+        details = {"sha": sha, "ci_sha": ci_sha, "source": source, "branch": check_branch,
+                   "configured_branch": self.branch,
                    "matched": [{"sha": cm["sha"], "message": (cm.get("commit") or {}).get("message", "").split("\n")[0][:120]}
                                for cm in matched],
                    "ci": [{"id": r.get("id"), "name": r.get("name"), "status": r.get("status"),
                            "conclusion": r.get("conclusion"), "url": r.get("html_url")} for r in ci]}
         if not ci:
             return Evidence(self.name, "refuted" if window_closed else "pending",
-                            f"{what} on {self.branch}, but no CI run found", commit_url, details)
-        bad = [r for r in ci if r.get("status") == "completed" and r.get("conclusion") not in OK_CONCLUSIONS]
+                            f"{what} on {check_branch}, but no CI run found", commit_url, details)
+        bad = [r for r in ci if r.get("status") == "completed"
+               and r.get("conclusion") not in OK_CONCLUSIONS
+               and r.get("conclusion") not in INCONCLUSIVE_CONCLUSIONS]
         if bad:
             return Evidence(self.name, "refuted",
-                            f"{what} on {self.branch}; CI {bad[0].get('name')} "
+                            f"{what} on {check_branch}; CI {bad[0].get('name')} "
                             f"{bad[0].get('conclusion')}{via} (run {bad[0].get('id')})",
                             bad[0].get("html_url") or commit_url, details)
         if any(r.get("status") != "completed" for r in ci):
-            return Evidence(self.name, "pending", f"{what} on {self.branch}; CI still running{via}",
+            return Evidence(self.name, "pending", f"{what} on {check_branch}; CI still running{via}",
                             commit_url, details)
+        cancelled = [r for r in ci if r.get("conclusion") in INCONCLUSIVE_CONCLUSIONS]
+        if cancelled:
+            # Latest attempt of at least one workflow was cancelled; not a false success.
+            return Evidence(self.name, "unknown",
+                            f"{what} on {check_branch}; CI {cancelled[0].get('name')} "
+                            f"cancelled{via} (run {cancelled[0].get('id')}) — inconclusive",
+                            cancelled[0].get("html_url") or commit_url, details)
         ids = ", ".join(str(r.get("id")) for r in ci)
         return Evidence(self.name, "verified",
-                        f"{what} on {self.branch} ({source}); CI green{via} (run {ids})",
+                        f"{what} on {check_branch} ({source}); CI green{via} (run {ids})",
                         commit_url, details)
