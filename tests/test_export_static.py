@@ -123,6 +123,15 @@ class ExportStaticTest(unittest.TestCase):
         self.assertEqual(public_url("\\\\evil.example/x"), "")
         self.assertEqual(public_url("/\\evil.example/x"), "")
         self.assertEqual(public_url("https://example.com:notaport/x"), "")
+        self.assertEqual(public_url("//evil.example/x"), "")
+        self.assertEqual(public_url("ftp://user:pass@files.example/a"), "")
+        # Public evidence URLs keep path segments that look like sk-* slugs.
+        self.assertEqual(
+            public_url("https://github.com/o/r/commit/sk-ant-aaaaaaaaaaaaaaaa"),
+            "https://github.com/o/r/commit/sk-ant-aaaaaaaaaaaaaaaa",
+        )
+        # Paths that would become protocol-relative after scrubbing are dropped.
+        self.assertEqual(public_url(f"/{SECRET}//evil.example/x"), "")
 
     def test_public_text_and_safe_trace_id(self):
         # Redact the secret in place; keep surrounding ordinary text.
@@ -130,9 +139,17 @@ class ExportStaticTest(unittest.TestCase):
         self.assertEqual(public_text(f"token_{SECRET}"), "token_")
         self.assertEqual(public_text("fine"), "fine")
         self.assertEqual(public_text("risk-assessment"), "risk-assessment")
+        self.assertEqual(public_text("update-sk-learn-deps"), "update-sk-learn-deps")
         self.assertEqual(public_text("Deploy https://github.com/org/repo"),
                          "Deploy https://github.com/org/repo")
         self.assertNotIn("token=", public_text("HTTPS://ex.com/x?token=sekrit"))
+        # Relative / schemeless path queries and non-http credentials must go.
+        self.assertNotIn("token=", public_text("see /runs/x.html?token=sekrit"))
+        self.assertNotIn("token=", public_text("hook at example.com/h?token=sekrit"))
+        self.assertNotIn("pass@", public_text("mirror ftp://user:pass@files.example/a"))
+        self.assertNotIn("secret@", public_text("file://user:secret@/tmp/x"))
+        self.assertNotIn("sekrit@", public_text("ssh://git:sekrit@github.com/o/r.git"))
+        self.assertNotIn("javascript:", public_text("click javascript:alert(1)"))
         self.assertEqual(safe_trace_filename("abc123"), "abc123")
         self.assertIsNone(safe_trace_filename("../etc/passwd"))
         self.assertIsNone(safe_trace_filename("/tmp/x"))
@@ -146,6 +163,14 @@ class ExportStaticTest(unittest.TestCase):
         self.assertEqual(kept["runactuals.run.title"], "Ready? Ship it")
         self.assertNotIn(SECRET, kept.get(c.GEN_AI_REQUEST_MODEL, ""))
         self.assertNotIn("sk-ant-", kept.get(c.GEN_AI_REQUEST_MODEL, ""))
+        # Standalone non-http / schemeless query values are scrubbed or dropped.
+        kept2 = filter_attrs({
+            "runactuals.run.title": "ftp://user:pass@files.example/a?token=x",
+            c.GEN_AI_AGENT_NAME: "example.com/hook?token=sekrit",
+        })
+        self.assertNotIn("pass@", json.dumps(kept2))
+        self.assertNotIn("token=", json.dumps(kept2))
+        self.assertEqual(kept2.get(c.GEN_AI_AGENT_NAME), "example.com/hook")
 
     def test_filter_attrs_drops_blocked_and_unknown(self):
         kept = filter_attrs({
@@ -269,6 +294,21 @@ class ExportStaticTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(Path(self.out, "data", "report.json").is_file())
         assert_export_is_public(Path(self.out, "data", "report.json").read_text())
+
+    def test_normalized_claim_agrees_with_summary_counts(self):
+        store = Store(self.db)
+        store.add_spans([
+            root("cap", agent="bot", claimed="Succeeded",
+                 start=1, end=2, **{"runactuals.run.title": "Caps"}),
+        ])
+        export_static(store, self.out)
+        store.close()
+        data = json.loads(Path(self.out, "data", "report.json").read_text())
+        run = data["runs"][0]
+        self.assertEqual(run["claimed"], "succeeded")
+        self.assertEqual(data["summary"]["claimed_successes"], 1)
+        index = Path(self.out, "index.html").read_text(encoding="utf-8")
+        self.assertIn("succeeded", index.lower())
 
 
 if __name__ == "__main__":

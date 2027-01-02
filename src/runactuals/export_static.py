@@ -57,15 +57,15 @@ BLOCKED_ATTR_KEY_PARTS = (
     "status_message",
 )
 
-# Values that look like secrets or credentials must not survive the export.
-# Length floors avoid ordinary words; lookbehind only blocks alphanumerics so
-# prefixes like ``token_sk-…`` still match. Matches are substituted in place.
+# Values that look like secrets. Bare ``sk-`` requires 20+ chars and must not
+# start after ``-`` (so ``update-sk-learn-deps`` stays). Provider-prefixed forms
+# stay at 8+. Underscore prefixes like ``token_sk-…`` still match.
 _KEY_LIKE = re.compile(
     r"(?i)("
     r"\bBearer\s+\S+"
     r"|(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{8,}"
     r"|(?<![A-Za-z0-9])sk-proj-[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{20,}"
     r"|(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{20,}"
     r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}"
     r"|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"
@@ -76,8 +76,16 @@ _KEY_LIKE = re.compile(
 
 _SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PUBLIC_URL_SCHEMES = frozenset({"http", "https"})
-_EMBEDDED_URL = re.compile(r"(?i)\bhttps?://[^\s\"'<>]+")
+# Absolute URLs with ``scheme://`` (http, ftp, file, ssh, javascript, …).
+_ANY_SCHEME_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
+# Opaque dangerous schemes that omit ``://``.
+_OPAQUE_DANGEROUS = re.compile(r"(?i)\b(?:javascript|data|vbscript):[^\s\"'<>]*")
+# Path- or host-like tokens that may carry a query string.
+_PATHISH_QUERY = re.compile(
+    r"(?i)((?:[a-z][a-z0-9+.-]*://|//|/|(?:[a-z0-9-]+\.)+[a-z]{2,}/)[^\s\"'<>?]*)\?[^\s\"'<>]*"
+)
 _CTRL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]+")  # C0 controls except tab/space
+_HAS_SCHEME = re.compile(r"(?i)^[a-z][a-z0-9+.-]*:")
 
 
 def _normalize_url_candidate(url: str) -> str:
@@ -86,7 +94,11 @@ def _normalize_url_candidate(url: str) -> str:
 
 
 def public_url(url: str | None) -> str:
-    """Keep http(s) host/path only; drop credentials, query, fragment, and other schemes."""
+    """Keep absolute http(s) host/path only; drop credentials, query, and other schemes.
+
+    Relative paths are allowed only when they begin with a single ``/`` (not ``//``).
+    Path contents are never rewritten by key-like patterns (public CI/commit URLs stay intact).
+    """
     if not url:
         return ""
     try:
@@ -96,17 +108,15 @@ def public_url(url: str | None) -> str:
         p = urlparse(raw)
         scheme = (p.scheme or "").lower()
         if scheme and scheme not in _PUBLIC_URL_SCHEMES:
-            return ""  # javascript:, data:, etc.
-        # Protocol-relative or backslash-normalized "//host/..." — reject.
+            return ""  # ftp:, file:, javascript:, data:, …
         if not scheme and p.netloc:
-            return ""
+            return ""  # protocol-relative
         if not scheme and not p.netloc:
-            if raw.startswith("//"):
-                return ""
             path = raw.split("?", 1)[0].split("#", 1)[0]
-            if path.startswith("//"):
+            # Single-slash paths only; reject protocol-relative and any ``//`` form.
+            if not path.startswith("/") or path.startswith("//") or "//" in path:
                 return ""
-            return _KEY_LIKE.sub("", path)
+            return path
         host = p.hostname or ""
         try:
             port = p.port
@@ -116,24 +126,28 @@ def public_url(url: str | None) -> str:
             host = f"{host}:{port}"
         if not host:
             return ""
-        return _KEY_LIKE.sub("", urlunparse((scheme, host, p.path, "", "", "")))
+        return urlunparse((scheme, host, p.path, "", "", ""))
     except (ValueError, TypeError):
         return ""
 
 
 def public_text(value: Any, *, allow_empty: bool = True) -> str:
-    """Stringify a public field; redact key-like secrets and scrub embedded URLs."""
+    """Stringify a public field; redact secrets, drop non-http URLs, strip queries."""
     if value is None:
         return ""
     text = str(value)
     if not allow_empty and not text:
         return ""
     text = _KEY_LIKE.sub("", text)
+    text = _OPAQUE_DANGEROUS.sub("", text)
 
-    def _scrub_match(m: re.Match[str]) -> str:
+    def _scrub_scheme_url(m: re.Match[str]) -> str:
+        # Keep sanitized http(s); drop every other scheme (including userinfo).
         return public_url(m.group(0)) or ""
 
-    text = _EMBEDDED_URL.sub(_scrub_match, text)
+    text = _ANY_SCHEME_URL.sub(_scrub_scheme_url, text)
+    # Strip query strings from path-like / host-like tokens (incl. relative paths).
+    text = _PATHISH_QUERY.sub(r"\1", text)
     text = _KEY_LIKE.sub("", text)
     return text.strip()
 
@@ -158,12 +172,13 @@ def _is_standalone_url(value: str) -> bool:
     s = value.strip()
     if not s or any(ch.isspace() for ch in s):
         return False
-    n = _normalize_url_candidate(s).lower()
-    return (
-        n.startswith("http://") or n.startswith("https://")
-        or n.startswith("//") or n.startswith("javascript:")
-        or n.startswith("data:") or n.startswith("/")
-    )
+    n = _normalize_url_candidate(s)
+    if _HAS_SCHEME.match(n) or n.startswith("//") or n.startswith("/"):
+        return True
+    # Schemeless host/path with a query, e.g. example.com/hook?token=…
+    if "/" in n and "?" in n and "." in n.split("/", 1)[0]:
+        return True
+    return False
 
 
 def filter_attrs(attrs: dict | None) -> dict:
@@ -176,16 +191,19 @@ def filter_attrs(attrs: dict | None) -> dict:
             out[k] = _claimed_status(v)
             continue
         if isinstance(v, str):
-            # Always redact secrets / scrub embedded URLs in free text first.
-            cleaned = public_text(v)
-            if cleaned == "" and v != "":
-                continue
-            # Standalone URL values are reduced to sanitized http(s)/path form.
-            if _is_standalone_url(v) or _is_standalone_url(cleaned):
-                cleaned = public_url(v if _is_standalone_url(v) else cleaned)
+            if _is_standalone_url(v):
+                cleaned = public_url(v) or public_text(v)
                 if not cleaned:
                     continue
-            out[k] = cleaned
+                # Reject leftovers that still look like an absolute non-http URL.
+                if _HAS_SCHEME.match(_normalize_url_candidate(cleaned)) and not public_url(cleaned):
+                    continue
+                out[k] = cleaned
+            else:
+                cleaned = public_text(v)
+                if cleaned == "" and v != "":
+                    continue
+                out[k] = cleaned
         else:
             out[k] = v
     return out
@@ -247,11 +265,22 @@ def _as_float(value: Any) -> float:
 
 
 def _claimed_status(value: Any) -> str:
-    """Export a claimed status enum only; never fall back to a secret-bearing original."""
-    text = public_text(value).lower()
+    """Normalize to the public claimed-status enum; never keep free-form originals."""
+    text = str(value or "").strip().lower()
     if text in {c.CLAIMED_SUCCEEDED, c.CLAIMED_FAILED, c.CLAIMED_INTERRUPTED}:
         return text
     return "unknown"
+
+
+def _normalize_claimed_spans(spans: list[dict]) -> list[dict]:
+    """Rewrite claimed_status on every span before outcomes/cost are computed."""
+    out: list[dict] = []
+    for s in spans:
+        attrs = dict(s.get("attributes") or {})
+        if c.RA_CLAIMED_STATUS in attrs:
+            attrs[c.RA_CLAIMED_STATUS] = _claimed_status(attrs[c.RA_CLAIMED_STATUS])
+        out.append({**s, "attributes": attrs})
+    return out
 
 
 def public_report_json(report: Report) -> dict:
@@ -388,7 +417,8 @@ def export_static(store: Store, out_dir: str | Path) -> Path:
     runs_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    report = build_report(store.spans(), store.latest_evidence())
+    # Normalize claims first so badges, verdicts, and claimed-success counts agree.
+    report = build_report(_normalize_claimed_spans(store.spans()), store.latest_evidence())
     payload = public_report_json(report)
     (data_dir / "report.json").write_text(
         json.dumps(payload, indent=1, sort_keys=True) + "\n", encoding="utf-8")
