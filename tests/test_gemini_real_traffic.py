@@ -23,7 +23,8 @@ from runactuals.adapters import build_adapter
 from runactuals.checks import build_report, cost_claim_warnings
 from runactuals.model import group_runs
 from runactuals.prices import cost_usd, lookup
-from runactuals.proxy import accept_encoding_for_upstream, build_spans, decode_body, request_text_chars
+from runactuals.proxy import (accept_encoding_for_upstream, build_spans, decode_body,
+                              gemini_count_tokens_path, request_text_chars)
 
 from helpers import root, span
 from test_proxy import ProxyHarness
@@ -95,8 +96,23 @@ class GeminiUsageTest(unittest.TestCase):
         a = child(spans_for("/v1beta/models/gemini-embedding-001:embedContent",
                             {"content": {"parts": [{"text": text}]}}, json.dumps(EMBED_RESPONSE).encode()))
         self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 100)
-        self.assertEqual(a["runactuals.usage.estimated"], "chars/4")
+        self.assertEqual(a[c.RA_USAGE_SOURCE], c.USAGE_ESTIMATED)
+        self.assertEqual(a[c.RA_USAGE_ESTIMATED], "chars/4")
         self.assertAlmostEqual(a[c.RA_COST_USD], 100 * 0.15e-6, places=12)
+
+    def test_embed_with_measured_count_tokens_overrides_estimate(self):
+        text = "x" * 400
+        spans = build_spans(
+            "gemini", "POST", "/v1beta/models/gemini-embedding-001:embedContent",
+            {"content-type": "application/json"},
+            json.dumps({"content": {"parts": [{"text": text}]}}).encode(),
+            200, {"Content-Type": "application/json"}, json.dumps(EMBED_RESPONSE).encode(),
+            0, 1_000_000, "bot", embedding_tokens=87)
+        a = child(spans)
+        self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 87)
+        self.assertEqual(a[c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
+        self.assertNotIn(c.RA_USAGE_ESTIMATED, a)
+        self.assertAlmostEqual(a[c.RA_COST_USD], 87 * 0.15e-6, places=12)
 
     def test_batch_embed_without_usage_is_estimated(self):
         req = {"requests": [{"model": "models/gemini-embedding-001", "content": {"parts": [{"text": "y" * 80}]}},
@@ -105,6 +121,16 @@ class GeminiUsageTest(unittest.TestCase):
                             json.dumps(BATCH_EMBED_RESPONSE).encode()))
         self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 30)
         self.assertEqual(a[c.GEN_AI_REQUEST_MODEL], "gemini-embedding-001")
+        self.assertEqual(a[c.RA_USAGE_SOURCE], c.USAGE_ESTIMATED)
+
+    def test_count_tokens_path_mapping(self):
+        self.assertEqual(
+            gemini_count_tokens_path("/v1beta/models/gemini-embedding-001:embedContent?key=SECRET"),
+            "/v1beta/models/gemini-embedding-001:countTokens?key=SECRET")
+        self.assertEqual(
+            gemini_count_tokens_path("/v1beta/models/text-embedding-004:batchEmbedContents"),
+            "/v1beta/models/text-embedding-004:countTokens")
+        self.assertIsNone(gemini_count_tokens_path("/v1beta/models/gemini-2.0-flash:generateContent"))
 
     def test_no_usage_on_chat_is_unknown_not_zero(self):
         a = child(spans_for("/v1beta/models/gemini-3.1-flash-lite:generateContent", {},

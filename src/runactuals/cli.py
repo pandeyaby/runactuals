@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from .checks import build_report, run_cost
+from .checks import build_report, embedding_cost_label, run_cost
 from .server import report_json, serve
 from .store import Store
 from .verify import load_config, verify_runs
@@ -29,6 +29,9 @@ def _print_report(rep) -> None:
     print(f"\nruns={c.runs} claimed_successes={c.claimed_successes} verified_outcomes={c.verified_outcomes} "
           f"false_failures={len(rep.false_failures)} false_successes={len(rep.false_successes)}")
     print(f"total=${c.total_usd:.4f} cost_per_verified_outcome={per_v} (naive per claimed success {per_c})")
+    emb = embedding_cost_label(c.embedding_cost_source)
+    if emb:
+        print(f"{emb} (embedding_cost_source={c.embedding_cost_source})")
     flagged = [e for e in rep.audit if e["flag"]]
     print(f"audit_events={len(rep.audit)} flagged={len(flagged)}"
           + "".join(f"\n  ! {e['action']} {e['target']}: {e['flag']}" for e in flagged))

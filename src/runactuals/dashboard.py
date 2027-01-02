@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 from html import escape
 
-from .checks import FALSE_FAILURE, FALSE_SUCCESS, Report, run_cost
+from .checks import (FALSE_FAILURE, FALSE_SUCCESS, Report, embedding_cost_label,
+                     embedding_cost_source, run_cost)
 
 CSS = """
 :root{--fg:#111827;--muted:#4b5563;--bg:#ffffff;--line:#d1d5db;--card:#f9fafb}
@@ -49,6 +50,7 @@ def render_index(report: Report) -> str:
     c = report.cost
     loops = sum(1 for ws in report.warnings.values() if ws)
     flagged = sum(1 for e in report.audit if e["flag"])
+    emb_label = embedding_cost_label(c.embedding_cost_source)
     cards = [
         (len(report.runs), "runs recorded"),
         (f"{c.claimed_successes} / {c.verified_outcomes}", "claimed successes / verified outcomes"),
@@ -58,6 +60,8 @@ def render_index(report: Report) -> str:
         (loops, "runs with loop, drift or cost-claim warnings"),
         (flagged, "sensitive actions with no approval"),
     ]
+    if emb_label:
+        cards.append((c.embedding_cost_source, emb_label))
     html = ['<div class=cards>'] + [f"<div class=card><b>{escape(str(v))}</b><span>{escape(k)}</span></div>"
                                     for v, k in cards] + ["</div>"]
     html.append("<h2>Runs: claimed vs verified</h2><table><tr><th>Started</th><th>Agent / run</th>"
@@ -105,10 +109,12 @@ def render_run(report: Report, trace_id: str) -> str | None:
     if not run:
         return None
     o = report.outcomes[trace_id]
+    emb = embedding_cost_label(embedding_cost_source([run]))
+    emb_bit = f" &middot; {escape(emb)}" if emb else ""
     html = [f"<p><a href='/'>&larr; all runs</a></p><h2>{escape(run.title)}</h2>",
             f"<p>Agent <b>{escape(run.agent)}</b> &middot; trace <code>{escape(trace_id)}</code><br>"
             f"Claimed {_badge(run.claimed_status)} &middot; verified {_badge(o.actual)} "
-            f"&middot; cost {_usd(run_cost(run))}</p>"]
+            f"&middot; cost {_usd(run_cost(run))}{emb_bit}</p>"]
     html.append("<h2>Evidence</h2><table><tr><th>Adapter</th><th>Status</th><th>Summary</th></tr>")
     for e in o.evidence:
         html.append(f"<tr><td>{escape(e['adapter'])}</td><td>{_badge(e['status'])}</td>"

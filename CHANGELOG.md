@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Gemini embedding spans: measure input tokens with free `models.countTokens` after
+  responding (no client latency), fall back to chars/4 only on failure, and mark
+  `runactuals.usage.source` as measured or estimated. Reports/dashboard/README label
+  embedding cost measured, estimated, or mixed.
+
 ## [0.1.0a2] — 2027-01-02
 
 Docs and packaging refresh so PyPI shows the live install path.

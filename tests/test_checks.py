@@ -2,7 +2,8 @@ import unittest
 
 from runactuals import conventions as c
 from runactuals.checks import (FALSE_FAILURE, FALSE_SUCCESS, audit_timeline, cost_summary,
-                               drift_warnings, loop_warnings, outcome)
+                               drift_warnings, embedding_cost_label, embedding_cost_source,
+                               loop_warnings, outcome)
 from runactuals.model import group_runs
 
 from helpers import root, span, tool
@@ -62,6 +63,27 @@ class CostTest(unittest.TestCase):
     def test_no_verified_outcomes(self):
         runs = group_runs([root()])
         self.assertIsNone(cost_summary(runs, {}).cost_per_verified_outcome)
+
+    def test_embedding_cost_source_measured_estimated_mixed(self):
+        measured = group_runs([
+            root("m"),
+            span("m", **{c.GEN_AI_OPERATION: "embeddings", c.RA_USAGE_SOURCE: c.USAGE_MEASURED,
+                         c.GEN_AI_INPUT_TOKENS: 10, c.RA_COST_USD: 0.001}),
+        ])
+        estimated = group_runs([
+            root("e"),
+            span("e", **{c.GEN_AI_OPERATION: "embeddings", c.RA_USAGE_SOURCE: c.USAGE_ESTIMATED,
+                         c.RA_USAGE_ESTIMATED: "chars/4", c.GEN_AI_INPUT_TOKENS: 12,
+                         c.RA_COST_USD: 0.002}),
+        ])
+        self.assertEqual(embedding_cost_source(measured), c.USAGE_MEASURED)
+        self.assertEqual(embedding_cost_source(estimated), c.USAGE_ESTIMATED)
+        self.assertEqual(embedding_cost_source(measured + estimated), "mixed")
+        self.assertEqual(embedding_cost_label("mixed"),
+                         "embedding cost mixed (measured + estimated)")
+        self.assertIsNone(embedding_cost_source(group_runs([root("x")])))
+        s = cost_summary(measured + estimated, {})
+        self.assertEqual(s.embedding_cost_source, "mixed")
 
 
 class LoopTest(unittest.TestCase):
