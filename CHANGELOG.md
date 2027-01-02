@@ -7,7 +7,8 @@ All notable changes to this project are documented in this file.
 - Drop-in example: official OpenAI Python SDK → RunActuals proxy → Gemini
   OpenAI-compatible API (`examples/openai_sdk_gemini.py`, `examples/README.md`)
 - Proxy: measure OpenAI-compatible Gemini `/v1beta/openai/embeddings` via
-  `models.countTokens` when the response omits usage (same path as native embeds)
+  `models.countTokens` when the response omits usage; remap OpenAI-compat
+  `Authorization: Bearer` to `x-goog-api-key` for that native countTokens call
 - Gemini embedding spans: measure input tokens with free `models.countTokens` after
   responding (no client latency), fall back to chars/4 only on failure, and mark
   `runactuals.usage.source` as measured or estimated. Reports/dashboard/README label

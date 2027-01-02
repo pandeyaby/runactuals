@@ -180,15 +180,44 @@ def parse_total_tokens(payloads: list[dict]) -> int | None:
     return total if found else None
 
 
+def count_tokens_headers(path: str, headers: dict[str, str]) -> dict[str, str]:
+    """Adapt auth for native ``models.countTokens``.
+
+    OpenAI-compatible Gemini clients send ``Authorization: Bearer <API key>``.
+    Native Gemini endpoints (including countTokens) expect ``x-goog-api-key`` or
+    ``?key=`` and reject a Gemini API key sent as Bearer. Convert Bearer →
+    ``x-goog-api-key`` only for traffic that arrived on ``/…/openai/…``.
+    """
+    if "/openai/" not in path.lower():
+        return headers
+    out = dict(headers)
+    auth_name = auth_key = None
+    for k, v in out.items():
+        if k.lower() == "authorization":
+            auth_name = k
+            parts = v.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                auth_key = parts[1].strip()
+            break
+    if not auth_key:
+        return out
+    if not any(k.lower() == "x-goog-api-key" for k in out):
+        out["x-goog-api-key"] = auth_key
+    if auth_name is not None:
+        del out[auth_name]
+    return out
+
+
 def measure_gemini_embedding_tokens(origin: str, path: str, headers: dict[str, str],
                                     request_body: bytes, timeout: float) -> int | None:
     """Ask Gemini ``models.countTokens`` for embedding input tokens.
 
-    Forwards the same client API key (query ``key`` / ``x-goog-api-key`` / Authorization)
-    and never logs it. Returns ``totalTokens`` or ``None`` if measurement fails.
-    ``countTokens`` is free (Billing FAQ ``GetTokens``) and supports embedding models
-    such as ``gemini-embedding-001`` on the Gemini Developer API, including traffic
-    that arrived via the OpenAI-compatible ``/v1beta/openai/embeddings`` path.
+    Forwards the same client API key (query ``key`` / ``x-goog-api-key``, or Bearer
+    remapped for OpenAI-compat traffic) and never logs it. Returns ``totalTokens``
+    or ``None`` if measurement fails. ``countTokens`` is free (Billing FAQ
+    ``GetTokens``) and supports embedding models such as ``gemini-embedding-001``
+    on the Gemini Developer API, including traffic that arrived via the
+    OpenAI-compatible ``/v1beta/openai/embeddings`` path.
     """
     req = _json(request_body) or {}
     contents = embedding_contents(req)
@@ -201,7 +230,7 @@ def measure_gemini_embedding_tokens(origin: str, path: str, headers: dict[str, s
     body = json.dumps({"contents": contents}).encode()
     try:
         status, resp_headers, resp_body = call_upstream(
-            "POST", origin, ct_path, headers, body, timeout)
+            "POST", origin, ct_path, count_tokens_headers(path, headers), body, timeout)
     except ProxyError:
         return None
     if not (200 <= status < 300):

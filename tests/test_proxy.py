@@ -16,8 +16,9 @@ from runactuals import conventions as c
 from runactuals.model import group_runs
 from runactuals.prices import cost_usd
 from runactuals.proxy import (apply_measured_embedding_tokens, build_spans,
-                              embedding_contents, gemini_count_tokens_path, infer_route,
-                              serve_proxy, sse_payloads, upstream_url)
+                              count_tokens_headers, embedding_contents,
+                              gemini_count_tokens_path, infer_route, serve_proxy,
+                              sse_payloads, upstream_url)
 from runactuals.record import SpanWriter
 from runactuals.redact import REDACTED
 from runactuals.store import Store
@@ -55,9 +56,9 @@ class FakeAPI(ThreadingHTTPServer):
             model = "gpt-4o-mini"
             if "/openai/" in path_only:
                 try:
-                    model = json.loads(body.decode()).get("model") or "gemini-2.0-flash"
+                    model = json.loads(body.decode()).get("model") or "gemini-3.5-flash-lite"
                 except (ValueError, UnicodeDecodeError):
-                    model = "gemini-2.0-flash"
+                    model = "gemini-3.5-flash-lite"
             if b'"stream": true' in body or b'"stream":true' in body:
                 usage = (
                     '{"usage":{"prompt_tokens":10,"completion_tokens":20},'
@@ -485,7 +486,7 @@ class ProxyTest(unittest.TestCase):
     def test_gemini_openai_compat_chat_records_usage_and_cost(self):
         """OpenAI SDK pointed at Gemini's OpenAI-compatible endpoint via /gemini prefix."""
         status, _, body = self.h.request("/gemini/v1beta/openai/chat/completions", {
-            "model": "gemini-2.0-flash",
+            "model": "gemini-3.5-flash-lite",
             "messages": [{"role": "user", "content": "hi"}],
         }, headers={
             "Authorization": f"Bearer {FAKE_GEMINI_KEY}",
@@ -500,10 +501,10 @@ class ProxyTest(unittest.TestCase):
                     if s["attributes"].get(c.GEN_AI_OPERATION) == c.OP_CHAT)
         a = chat["attributes"]
         self.assertEqual(a[c.GEN_AI_PROVIDER], "gemini")
-        self.assertEqual(a[c.GEN_AI_REQUEST_MODEL], "gemini-2.0-flash")
+        self.assertEqual(a[c.GEN_AI_REQUEST_MODEL], "gemini-3.5-flash-lite")
         self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 10)
         self.assertEqual(a[c.GEN_AI_OUTPUT_TOKENS], 20)
-        self.assertEqual(a[c.RA_COST_USD], cost_usd("gemini-2.0-flash", 10, 20))
+        self.assertEqual(a[c.RA_COST_USD], cost_usd("gemini-3.5-flash-lite", 10, 20))
         runs = group_runs(self.h.store.spans())
         self.assertEqual(runs[0].agent, "openai-sdk-gemini")
         self.assertNotIn(FAKE_GEMINI_KEY, json.dumps(self.h.store.spans()))
@@ -549,7 +550,9 @@ class ProxyTest(unittest.TestCase):
         count_calls = [r for r in self.h.fake.requests if "countTokens" in r[1]]
         self.assertEqual(len(count_calls), 1)
         forwarded = {k.lower(): v for k, v in count_calls[0][2].items()}
-        self.assertEqual(forwarded.get("authorization"), f"Bearer {FAKE_GEMINI_KEY}")
+        # Native countTokens needs x-goog-api-key; Bearer from OpenAI SDK is remapped.
+        self.assertEqual(forwarded.get("x-goog-api-key"), FAKE_GEMINI_KEY)
+        self.assertNotIn("authorization", forwarded)
         self.assertNotIn(FAKE_GEMINI_KEY, json.dumps(self.h.store.spans()))
 
     def test_openai_compat_embedding_helpers(self):
@@ -571,6 +574,18 @@ class ProxyTest(unittest.TestCase):
             "/v1beta/models/gemini-embedding-001:countTokens?key=SECRET",
         )
         self.assertIsNone(gemini_count_tokens_path("/v1beta/openai/embeddings"))
+        remapped = count_tokens_headers(
+            "/v1beta/openai/embeddings",
+            {"Authorization": f"Bearer {FAKE_GEMINI_KEY}", "Accept": "application/json"},
+        )
+        self.assertEqual(remapped.get("x-goog-api-key"), FAKE_GEMINI_KEY)
+        self.assertNotIn("Authorization", remapped)
+        native = count_tokens_headers(
+            "/v1beta/models/gemini-embedding-001:embedContent",
+            {"Authorization": f"Bearer {FAKE_GEMINI_KEY}"},
+        )
+        self.assertEqual(native.get("Authorization"), f"Bearer {FAKE_GEMINI_KEY}")
+        self.assertNotIn("x-goog-api-key", native)
 
 
 if __name__ == "__main__":

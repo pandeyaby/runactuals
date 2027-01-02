@@ -23,7 +23,8 @@ from openai import OpenAI
 
 AGENT = "openai-sdk-gemini"
 PROXY_BASE = "http://127.0.0.1:8787/gemini/v1beta/openai/"
-CHAT_MODEL = "gemini-2.0-flash"
+# gemini-2.0-flash is shut down; use a current priced model (see ai.google.dev/gemini-api/docs/models).
+CHAT_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-001"
 
 
