@@ -1,5 +1,6 @@
 # Deploys the committed site/ folder to GitHub Pages.
-# Inert until Pages is enabled for this repository (Settings → Pages → GitHub Actions).
+# Skips entirely until Pages is enabled (Settings → Pages → GitHub Actions),
+# so pushes to main stay green while the workflow remains ready.
 name: Deploy GitHub Pages
 
 on:
@@ -18,6 +19,8 @@ concurrency:
 
 jobs:
   deploy:
+    # github.event.repository.has_pages is false until Pages is enabled.
+    if: ${{ github.event.repository.has_pages == true }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

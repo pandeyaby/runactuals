@@ -15,7 +15,9 @@ from runactuals.export_static import (
     assert_export_is_public,
     export_static,
     filter_attrs,
+    public_text,
     public_url,
+    safe_trace_filename,
 )
 from runactuals.store import Store
 
@@ -40,7 +42,7 @@ def _poisoned_db(path: str) -> Store:
             start=1_700_000_000_000_000_000, end=1_700_000_000_100_000_000,
             **{
                 "runactuals.run.title": "Poisoned run",
-                c.RA_STATUS_MESSAGE: "ok",
+                c.RA_STATUS_MESSAGE: f"Exception: prompt leaked {SECRET}",
                 c.GEN_AI_REQUEST_MODEL: "gemini-2.0-flash",
                 c.GEN_AI_INPUT_TOKENS: 12,
                 c.GEN_AI_OUTPUT_TOKENS: 34,
@@ -74,8 +76,8 @@ def _poisoned_db(path: str) -> Store:
             **{
                 c.GEN_AI_OPERATION: "chat",
                 c.GEN_AI_REQUEST_MODEL: "gemini-2.0-flash",
-                c.GEN_AI_INPUT_TOKENS: 5,
-                c.GEN_AI_OUTPUT_TOKENS: 7,
+                c.GEN_AI_INPUT_TOKENS: "5",  # non-int string must not abort export
+                c.GEN_AI_OUTPUT_TOKENS: "not-a-number",
                 c.RA_COST_USD: 0.0004,
                 "http.url": f"https://generativelanguage.googleapis.com/v1/models?key={GOOGLE}",
                 "extra.secret": SECRET,
@@ -84,9 +86,14 @@ def _poisoned_db(path: str) -> Store:
     ])
     store.add_evidence(
         "poison", "github_commit_ci", "verified",
-        summary="commit abc123 on visual-draft",
-        url=f"https://github.com/pandeyaby/why-next/commit/abc123?token={SECRET}&key={GOOGLE}",
+        summary=f"commit abc123 token={SECRET}",
+        url=f"https://user:{SECRET}@github.com/pandeyaby/why-next/commit/abc123?token={SECRET}&key={GOOGLE}",
         details={"authorization": BEARER, "raw": PREVIEW},
+    )
+    store.add_evidence(
+        "poison", "evil", "verified",
+        summary="looks fine",
+        url="javascript:alert(1)",
     )
     return store
 
@@ -100,12 +107,26 @@ class ExportStaticTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_public_url_strips_query_and_fragment(self):
+    def test_public_url_strips_query_credentials_and_bad_schemes(self):
         self.assertEqual(
             public_url("https://github.com/o/r/commit/abc?token=sekrit#L1"),
             "https://github.com/o/r/commit/abc",
         )
+        self.assertEqual(
+            public_url(f"https://user:{SECRET}@github.com/o/r/commit/abc"),
+            "https://github.com/o/r/commit/abc",
+        )
         self.assertEqual(public_url("/path?x=1"), "/path")
+        self.assertEqual(public_url("javascript:alert(1)"), "")
+        self.assertEqual(public_url("data:text/html,hi"), "")
+
+    def test_public_text_and_safe_trace_id(self):
+        self.assertEqual(public_text(f"ok {SECRET}"), "")
+        self.assertEqual(public_text("fine"), "fine")
+        self.assertEqual(safe_trace_filename("abc123"), "abc123")
+        self.assertIsNone(safe_trace_filename("../etc/passwd"))
+        self.assertIsNone(safe_trace_filename("/tmp/x"))
+        self.assertIsNone(safe_trace_filename("a/b"))
 
     def test_filter_attrs_drops_blocked_and_unknown(self):
         kept = filter_attrs({
@@ -115,6 +136,7 @@ class ExportStaticTest(unittest.TestCase):
             "gen_ai.prompt": "p",
             c.GEN_AI_TOOL_CALL_ARGS: '{"api_key":"x"}',
             "not.on.allowlist": "nope",
+            c.RA_STATUS_MESSAGE: "exception body",
             c.RA_COST_USD: 0.1,
             "http.url": f"https://example.com/x?key={GOOGLE}",
         })
@@ -125,11 +147,13 @@ class ExportStaticTest(unittest.TestCase):
         self.assertNotIn("gen_ai.prompt", kept)
         self.assertNotIn(c.GEN_AI_TOOL_CALL_ARGS, kept)
         self.assertNotIn("not.on.allowlist", kept)
+        self.assertNotIn(c.RA_STATUS_MESSAGE, kept)
         self.assertNotIn("http.url", kept)  # not allowlisted
         blob = json.dumps(kept)
         self.assertNotIn(SECRET, blob)
         self.assertNotIn("Bearer", blob)
         self.assertNotIn(GOOGLE, blob)
+        self.assertNotIn("exception body", blob)
 
     def test_export_drops_previews_headers_prompts_and_secrets(self):
         store = _poisoned_db(self.db)
@@ -158,6 +182,9 @@ class ExportStaticTest(unittest.TestCase):
             self.assertNotIn("tool.call.arguments", text)
             self.assertNotIn("?token=", text)
             self.assertNotIn("?key=", text)
+            self.assertNotIn("Exception:", text)
+            self.assertNotIn("javascript:", text)
+            self.assertNotIn("user:", text)
 
         data = json.loads(report)
         self.assertTrue(data["snapshot"])
@@ -169,19 +196,49 @@ class ExportStaticTest(unittest.TestCase):
         self.assertEqual(run["actual"], "succeeded")
         self.assertEqual(run["models"], ["gemini-2.0-flash"])
         self.assertEqual(run["usage_sources"], ["measured"])
-        self.assertEqual(run["evidence"][0]["url"],
-                         "https://github.com/pandeyaby/why-next/commit/abc123")
-        # Only allowlisted attr keys appear under spans.
+        self.assertEqual(run["input_tokens"], 17)  # 12 + 5 from string token
+        self.assertEqual(run["output_tokens"], 34)  # bad token ignored as 0
+        # Evidence summary with secret dropped; js URL dropped; creds stripped.
+        urls = {e["url"] for e in run["evidence"]}
+        self.assertIn("https://github.com/pandeyaby/why-next/commit/abc123", urls)
+        self.assertNotIn("javascript:alert(1)", urls)
+        for e in run["evidence"]:
+            self.assertNotIn(SECRET, e["summary"])
         for s in run["spans"]:
             for key in s["attributes"]:
                 self.assertIn(key, ALLOWED_ATTR_KEYS)
             self.assertEqual(s["events"], [])
             self.assertEqual(s["status_message"], "")
+            self.assertNotIn(c.RA_STATUS_MESSAGE, s["attributes"])
 
         self.assertIn("Poisoned run", index)
         self.assertIn("runs/poison.html", index)
         self.assertIn("../index.html", run_html)
         self.assertIn("Static snapshot", index)
+        self.assertNotIn("Exception:", index)
+
+    def test_reexport_removes_stale_run_pages(self):
+        store = _poisoned_db(self.db)
+        export_static(store, self.out)
+        stale = Path(self.out) / "runs" / "stale-old.html"
+        stale.write_text("old", encoding="utf-8")
+        export_static(store, self.out)
+        store.close()
+        self.assertFalse(stale.exists())
+        self.assertTrue((Path(self.out) / "runs" / "poison.html").is_file())
+
+    def test_unsafe_trace_id_does_not_escape_out_dir(self):
+        store = Store(self.db)
+        store.add_spans([
+            root("../escape", agent="bot", claimed="succeeded",
+                 start=1, end=2, **{"runactuals.run.title": "Escape"}),
+        ])
+        export_static(store, self.out)
+        store.close()
+        out = Path(self.out).resolve()
+        self.assertEqual(list((out / "runs").glob("*.html")), [])
+        self.assertFalse((out.parent / "escape.html").exists())
+        self.assertFalse((out / "escape.html").exists())
 
     def test_cli_export_static(self):
         store = _poisoned_db(self.db)

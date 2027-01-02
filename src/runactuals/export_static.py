@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -20,11 +21,12 @@ from .model import Run
 from .store import Store
 
 # Attribute keys that may appear in exported span/resource JSON and HTML.
+# Intentionally omits runactuals.run.status_message: the SDK stores exception
+# text there, which can include prompt/error bodies.
 ALLOWED_ATTR_KEYS = frozenset({
     "runactuals.run.title",
     c.GEN_AI_AGENT_NAME,
     c.RA_CLAIMED_STATUS,
-    c.RA_STATUS_MESSAGE,
     c.GEN_AI_REQUEST_MODEL,
     c.GEN_AI_INPUT_TOKENS,
     c.GEN_AI_OUTPUT_TOKENS,
@@ -52,6 +54,7 @@ ALLOWED_ATTR_KEYS = frozenset({
 BLOCKED_ATTR_KEY_PARTS = (
     "preview", "header", "prompt", "completion", "arguments",
     "authorization", "cookie", "api_key", "apikey", "access_token",
+    "status_message",
 )
 
 # Values that look like secrets or credentials must not survive the export.
@@ -69,17 +72,60 @@ _KEY_LIKE = re.compile(
     r")"
 )
 
+_SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_PUBLIC_URL_SCHEMES = frozenset({"http", "https"})
+
 
 def public_url(url: str | None) -> str:
-    """Keep scheme/host/path only; drop query strings and fragments."""
+    """Keep http(s) host/path only; drop credentials, query, fragment, and other schemes."""
     if not url:
         return ""
-    p = urlparse(str(url))
-    if not p.scheme and not p.netloc:
-        # Relative or bare path — still strip ?query.
-        path = str(url).split("?", 1)[0].split("#", 1)[0]
+    raw = str(url).strip()
+    p = urlparse(raw)
+    scheme = (p.scheme or "").lower()
+    if scheme and scheme not in _PUBLIC_URL_SCHEMES:
+        return ""  # javascript:, data:, etc.
+    if not scheme and not p.netloc:
+        # Relative or bare path — still strip ?query / #fragment; never keep "//...".
+        if raw.startswith("//"):
+            return ""
+        path = raw.split("?", 1)[0].split("#", 1)[0]
         return path
-    return urlunparse((p.scheme, p.netloc, p.path, "", "", ""))
+    # Rebuild netloc without userinfo (user:password@).
+    host = p.hostname or ""
+    if p.port:
+        host = f"{host}:{p.port}"
+    if not host:
+        return ""
+    return urlunparse((scheme, host, p.path, "", "", ""))
+
+
+def public_text(value: Any, *, allow_empty: bool = True) -> str:
+    """Stringify a public field; drop key-like secrets and scrub embedded URLs."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not allow_empty and not text:
+        return ""
+    if _KEY_LIKE.search(text):
+        return ""
+    # Strip query strings from any http(s) URLs embedded in free text.
+    def _scrub_match(m: re.Match[str]) -> str:
+        return public_url(m.group(0)) or ""
+    text = re.sub(r"https?://[^\s\"'<>]+", _scrub_match, text)
+    if _KEY_LIKE.search(text):
+        return ""
+    return text
+
+
+def safe_trace_filename(trace_id: str) -> str | None:
+    """Return a basename-safe trace id, or None if it cannot be used as a path segment."""
+    tid = str(trace_id or "")
+    if not _SAFE_TRACE_ID.match(tid):
+        return None
+    if tid in {".", ".."} or "/" in tid or "\\" in tid:
+        return None
+    return tid
 
 
 def _blocked_attr_key(key: str) -> bool:
@@ -94,12 +140,16 @@ def filter_attrs(attrs: dict | None) -> dict:
         if k not in ALLOWED_ATTR_KEYS or _blocked_attr_key(k):
             continue
         if isinstance(v, str):
-            if _KEY_LIKE.search(v):
+            cleaned = public_text(v)
+            if cleaned == "" and v != "":
                 continue
-            # Strip query strings from any URL-shaped values.
             if "://" in v or "?" in v:
-                v = public_url(v)
-        out[k] = v
+                cleaned = public_url(v) or cleaned
+                if not cleaned:
+                    continue
+            out[k] = cleaned
+        else:
+            out[k] = v
     return out
 
 
@@ -109,11 +159,11 @@ def scrub_span(span: dict) -> dict:
         "trace_id": span.get("trace_id", ""),
         "span_id": span.get("span_id", ""),
         "parent_span_id": span.get("parent_span_id", ""),
-        "name": span.get("name", ""),
-        "start_ns": int(span.get("start_ns", 0)),
-        "end_ns": int(span.get("end_ns", 0)),
-        "status_code": int(span.get("status_code", 0)),
-        "status_message": "",  # raw OTLP status text can carry prompt/error bodies
+        "name": public_text(span.get("name", "")),
+        "start_ns": int(span.get("start_ns", 0) or 0),
+        "end_ns": int(span.get("end_ns", 0) or 0),
+        "status_code": int(span.get("status_code", 0) or 0),
+        "status_message": "",  # never export OTLP / SDK status text
         "attributes": filter_attrs(span.get("attributes")),
         "events": [],
         "resource": filter_attrs(span.get("resource")),
@@ -122,11 +172,32 @@ def scrub_span(span: dict) -> dict:
 
 def scrub_evidence_row(row: dict) -> dict:
     return {
-        "adapter": str(row.get("adapter") or ""),
-        "status": str(row.get("status") or ""),
-        "summary": str(row.get("summary") or ""),
+        "adapter": public_text(row.get("adapter") or ""),
+        "status": public_text(row.get("status") or ""),
+        "summary": public_text(row.get("summary") or ""),
         "url": public_url(row.get("url")),
     }
+
+
+def _as_int(value: Any) -> int:
+    try:
+        if value is None or value is False:
+            return 0
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return 0
+
+
+def _as_float(value: Any) -> float:
+    try:
+        if value is None or value is False:
+            return 0.0
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def public_report_json(report: Report) -> dict:
@@ -135,22 +206,28 @@ def public_report_json(report: Report) -> dict:
     for r in report.runs:
         o = report.outcomes[r.trace_id]
         spans = [scrub_span(s) for s in r.spans]
-        models, tokens_in, tokens_out, costs, usage_sources = [], 0, 0, 0.0, set()
+        root_attrs = spans and next(
+            (s["attributes"] for s in spans if s["span_id"] == r.root["span_id"]),
+            spans[0]["attributes"],
+        ) or {}
+        title = public_text(root_attrs.get("runactuals.run.title") or r.title)
+        agent = public_text(root_attrs.get(c.GEN_AI_AGENT_NAME) or r.agent) or "unknown"
+        claimed = public_text(root_attrs.get(c.RA_CLAIMED_STATUS) or o.claimed) or o.claimed
+        models, tokens_in, tokens_out, usage_sources = [], 0, 0, set()
         for s in spans:
             a = s["attributes"]
             if a.get(c.GEN_AI_REQUEST_MODEL):
                 models.append(str(a[c.GEN_AI_REQUEST_MODEL]))
-            tokens_in += int(a.get(c.GEN_AI_INPUT_TOKENS) or 0)
-            tokens_out += int(a.get(c.GEN_AI_OUTPUT_TOKENS) or 0)
-            costs += float(a.get(c.RA_COST_USD) or 0) + float(a.get(c.RA_SPEND_USD) or 0)
+            tokens_in += _as_int(a.get(c.GEN_AI_INPUT_TOKENS))
+            tokens_out += _as_int(a.get(c.GEN_AI_OUTPUT_TOKENS))
             if a.get(c.RA_USAGE_SOURCE):
                 usage_sources.add(str(a[c.RA_USAGE_SOURCE]))
         runs_out.append({
             "trace_id": r.trace_id,
-            "title": r.title,
-            "agent": r.agent,
+            "title": title,
+            "agent": agent,
             "start_ns": r.start_ns,
-            "claimed": o.claimed,
+            "claimed": claimed,
             "actual": o.actual,
             "verdict": o.mismatch or "consistent",
             "cost_usd": round(run_cost(r), 6),
@@ -160,7 +237,11 @@ def public_report_json(report: Report) -> dict:
             "usage_sources": sorted(usage_sources),
             "evidence": [scrub_evidence_row(e) for e in o.evidence],
             "warnings": [
-                {"kind": w.get("kind"), "count": w.get("count"), "message": w.get("message")}
+                {
+                    "kind": public_text(w.get("kind")),
+                    "count": _as_int(w.get("count")),
+                    "message": public_text(w.get("message")),
+                }
                 for w in report.warnings.get(r.trace_id, [])
             ],
             "spans": spans,
@@ -183,10 +264,10 @@ def public_report_json(report: Report) -> dict:
         "audit": [
             {
                 "time_ns": e["time_ns"],
-                "agent": e["agent"],
-                "action": e["action"],
+                "agent": public_text(e["agent"]),
+                "action": public_text(e["action"]),
                 "spend_usd": e["spend_usd"],
-                "flag": e["flag"],
+                "flag": public_text(e["flag"]) if e["flag"] else None,
             }
             for e in report.audit
         ],
@@ -199,30 +280,55 @@ def _report_for_html(report: Report) -> Report:
     for r in report.runs:
         spans = [scrub_span(s) for s in r.spans]
         root = next((s for s in spans if s["span_id"] == r.root["span_id"]), spans[0])
-        # Preserve title/claimed via allowlisted attrs already on root.
-        scrubbed_runs.append(Run(trace_id=r.trace_id, agent=r.agent, root=root, spans=spans))
-    # Outcomes still reference original evidence; scrub URLs for HTML links.
+        # Drop status_message attr if somehow present; title/claimed come from allowlisted attrs.
+        root_attrs = dict(root["attributes"])
+        root_attrs.pop(c.RA_STATUS_MESSAGE, None)
+        root = {**root, "attributes": root_attrs, "status_message": ""}
+        agent = public_text(root_attrs.get(c.GEN_AI_AGENT_NAME) or r.agent) or "unknown"
+        scrubbed_runs.append(Run(trace_id=r.trace_id, agent=agent, root=root, spans=spans))
     outcomes = {
         tid: Outcome(
-            claimed=o.claimed, actual=o.actual, mismatch=o.mismatch,
+            claimed=public_text(o.claimed) or o.claimed,
+            actual=o.actual, mismatch=o.mismatch,
             evidence=[scrub_evidence_row(e) for e in o.evidence])
         for tid, o in report.outcomes.items()
     }
-    # Audit: drop target / approval_ref (paths and refs are out of allowlist).
+    # Audit: drop target / approval_ref; scrub agent/action text.
     audit = [{
-        "time_ns": e["time_ns"], "trace_id": e["trace_id"], "agent": e["agent"],
-        "action": e["action"], "target": "", "actor": e["actor"],
-        "approval_ref": "", "spend_usd": e["spend_usd"], "flag": e["flag"],
+        "time_ns": e["time_ns"], "trace_id": e["trace_id"],
+        "agent": public_text(e["agent"]),
+        "action": public_text(e["action"]), "target": "",
+        "actor": public_text(e["actor"]),
+        "approval_ref": "", "spend_usd": e["spend_usd"],
+        "flag": public_text(e["flag"]) if e["flag"] else None,
     } for e in report.audit]
-    return Report(runs=scrubbed_runs, outcomes=outcomes, warnings=report.warnings,
+    # Warnings: scrub free-text messages (keep kinds for badges).
+    warnings = {
+        tid: [
+            {
+                "kind": public_text(w.get("kind")),
+                "count": _as_int(w.get("count")),
+                "message": public_text(w.get("message")),
+            }
+            for w in ws
+        ]
+        for tid, ws in report.warnings.items()
+    }
+    return Report(runs=scrubbed_runs, outcomes=outcomes, warnings=warnings,
                   cost=report.cost, audit=audit)
 
 
 def export_static(store: Store, out_dir: str | Path) -> Path:
-    """Write ``index.html``, ``runs/<id>.html``, and ``data/report.json`` under ``out_dir``."""
+    """Write ``index.html``, ``runs/<id>.html``, and ``data/report.json`` under ``out_dir``.
+
+    The ``runs/`` directory is replaced on each export so stale pages from a prior
+    snapshot cannot remain on disk for Pages to publish.
+    """
     out = Path(out_dir)
     runs_dir = out / "runs"
     data_dir = out / "data"
+    if runs_dir.exists():
+        shutil.rmtree(runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -236,21 +342,32 @@ def export_static(store: Store, out_dir: str | Path) -> Path:
         '<p class="tag"><strong>Static snapshot</strong> — read-only export. '
         "Sensitive fields (previews, headers, prompts) are omitted.</p>"
     )
+
+    def run_href(tid: str) -> str:
+        safe = safe_trace_filename(tid)
+        return f"runs/{safe}.html" if safe else "#"
+
     index = render_index(
         html_report,
-        run_href=lambda tid: f"runs/{tid}.html",
+        run_href=run_href,
         extra_header_html=banner,
     )
     (out / "index.html").write_text(index, encoding="utf-8")
 
     for r in html_report.runs:
+        safe = safe_trace_filename(r.trace_id)
+        if not safe:
+            continue
         page = render_run(
             html_report, r.trace_id,
             home_href="../index.html",
             extra_header_html=banner,
         )
         if page:
-            (runs_dir / f"{r.trace_id}.html").write_text(page, encoding="utf-8")
+            dest = (runs_dir / f"{safe}.html").resolve()
+            if not str(dest).startswith(str(runs_dir.resolve())):
+                continue
+            dest.write_text(page, encoding="utf-8")
 
     return out
 
@@ -262,6 +379,7 @@ def assert_export_is_public(text: str) -> None:
         "request_preview", "response_preview", "request_headers", "response_headers",
         "gen_ai.prompt", "gen_ai.completion", "gen_ai.input.messages",
         "gen_ai.output.messages", "tool.call.arguments", "authorization",
+        "javascript:", "data:text",
     ):
         if needle in lowered:
             raise AssertionError(f"blocked field leaked into export: {needle}")
@@ -270,3 +388,5 @@ def assert_export_is_public(text: str) -> None:
     # Query strings on http(s) URLs should have been stripped.
     if re.search(r"https?://[^\s\"']+\?[^\s\"']+", text):
         raise AssertionError("URL query string leaked into export")
+    if re.search(r"https?://[^/\s\"']+@", text):
+        raise AssertionError("URL userinfo leaked into export")
