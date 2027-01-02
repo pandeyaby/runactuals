@@ -39,6 +39,15 @@ The script sets `x-runactuals-agent: openai-sdk-gemini` and uses:
 OpenAI(base_url="http://127.0.0.1:8787/gemini/v1beta/openai/")
 ```
 
+Chat and embeddings share one W3C `traceparent` from a `runactuals.sdk.Recorder`
+run (OTLP to `:4318`), so the proxy attaches both calls to a single agent run
+instead of two. A bare shared `traceparent` without an SDK root also joins the
+spans into one trace, but then the report has no `invoke_agent` root / agent
+name — the Recorder root is what makes `runs=1` show up as `openai-sdk-gemini`.
+
+The chat prompt includes a short factual blurb about RunActuals and asks for a
+one-sentence summary (so the model does not invent a product description).
+
 Then inspect what was recorded:
 
 ```bash
