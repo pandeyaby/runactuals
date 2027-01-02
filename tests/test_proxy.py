@@ -318,15 +318,15 @@ class ProxyTest(unittest.TestCase):
         self.assertNotIn(FAKE_GEMINI_KEY, json.dumps(self.h.store.spans()))
 
     def test_count_tokens_does_not_delay_client_response(self):
-        client_done = threading.Event()
         count_entered = threading.Event()
-        client_finished_first = threading.Event()
+        release_count = threading.Event()
+        response_seen = threading.Event()
 
         def handler(method, path, headers, body):
             if "countTokens" in path:
                 count_entered.set()
-                if client_done.wait(2.0):
-                    client_finished_first.set()
+                # Stay blocked until the test confirms the client already got the embed.
+                self.assertTrue(release_count.wait(5.0), "countTokens was never released")
                 return 200, {"Content-Type": "application/json"}, json.dumps({
                     "totalTokens": 3,
                 }).encode()
@@ -346,21 +346,21 @@ class ProxyTest(unittest.TestCase):
             )
             result["status"] = st
             result["body"] = body
-            # Provisional estimated span is written before the response returns.
-            emb = wait_spans(self.h.store,
-                             lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
-            result["provisional_source"] = emb["attributes"].get(c.RA_USAGE_SOURCE)
-            client_done.set()
+            response_seen.set()
 
         t = threading.Thread(target=client)
         t.start()
         self.assertTrue(count_entered.wait(2.0), "countTokens was not called")
+        self.assertTrue(response_seen.wait(2.0),
+                        "client response was delayed until countTokens finished")
+        self.assertEqual(result.get("status"), 200)
+        # Provisional estimated span is durable before countTokens completes.
+        emb = wait_spans(self.h.store,
+                         lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        self.assertEqual(emb["attributes"].get(c.RA_USAGE_SOURCE), c.USAGE_ESTIMATED)
+        release_count.set()
         t.join(5.0)
         self.assertFalse(t.is_alive())
-        self.assertEqual(result.get("status"), 200)
-        self.assertEqual(result.get("provisional_source"), c.USAGE_ESTIMATED)
-        self.assertTrue(client_finished_first.is_set(),
-                        "client response was delayed until countTokens finished")
         emb = wait_spans(
             self.h.store,
             lambda s: (s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings"
