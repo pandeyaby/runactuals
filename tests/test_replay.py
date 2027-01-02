@@ -42,6 +42,8 @@ expect_head = "14cd7655"
 def fetch(path):
     if "/commits?" in path:
         return [{"sha": s, "commit": {"message": m}} for s, m in WINDOW]
+    if "/commits/" in path:
+        return {"sha": path.rsplit("/", 1)[1]}  # fixtures use short SHAs as identity
     if "/actions/runs?" in path:
         return {"workflow_runs": CI.get(path.split("head_sha=")[1].split("&")[0], [])}
     raise AssertionError(path)

@@ -7,9 +7,9 @@ the run's own status; it looks for proof (a commit, a green check, a receipt).
 from __future__ import annotations
 
 from .base import Evidence
-from .github import GitHubCommitCI
+from .github import GitHubCommitCI, RateLimited
 
-__all__ = ["ADAPTERS", "Evidence", "GitHubCommitCI", "build_adapter"]
+__all__ = ["ADAPTERS", "Evidence", "GitHubCommitCI", "RateLimited", "build_adapter"]
 
 
 ADAPTERS = {GitHubCommitCI.name: GitHubCommitCI}

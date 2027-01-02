@@ -71,8 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=int(os.environ.get("RUNACTUALS_PORT", "4318")))
     s.add_argument("--forward", action="append", default=[],
                    help="also send OTLP to this URL, e.g. http://datacat:4318/v1/traces (repeatable)")
-    s.add_argument("--config", default=os.environ.get("RUNACTUALS_CONFIG"))
-    s.add_argument("--verify-every", type=float, default=300, help="seconds between evidence checks")
+    s.add_argument("--verify-config", default=os.environ.get("RUNACTUALS_VERIFY_CONFIG"),
+                   help="evidence adapter TOML; enables incremental verify in a background thread")
+    s.add_argument("--config", default=os.environ.get("RUNACTUALS_CONFIG"),
+                   help="alias for --verify-config")
+    s.add_argument("--verify-every", type=float, default=5,
+                   help="minutes between incremental evidence checks (default 5)")
     s.add_argument("--demo", action="store_true", default=os.environ.get("RUNACTUALS_DEMO") == "1",
                    help="seed synthetic demo data into an empty database first")
     s.add_argument("--proxy-port", type=int,
@@ -84,9 +88,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--mcp-upstream", default=os.environ.get("RUNACTUALS_MCP_UPSTREAM"))
     s.add_argument("--proxy-agent", default=os.environ.get("RUNACTUALS_AGENT", "proxy"))
 
-    v = sub.add_parser("verify", help="run evidence adapters once")
+    v = sub.add_parser("verify", help="run evidence adapters once (incremental; skips final rows)")
     v.add_argument("--config", required=True)
-    v.add_argument("--recheck", action="store_true")
+    v.add_argument("--recheck", action="store_true",
+                   help="re-check runs that already have verified/refuted evidence")
+    v.add_argument("--limit", type=int, default=None,
+                   help="check at most N eligible runs this pass")
 
     sub.add_parser("demo", help="load synthetic lesson-builder runs and print the report")
     rp = sub.add_parser("replay", help="back-test past runs from a case file against real evidence")
@@ -161,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
 
     store = Store(a.db)
     if a.cmd == "verify":
-        for row in verify_runs(store, load_config(a.config), recheck=a.recheck):
+        for row in verify_runs(store, load_config(a.config), recheck=a.recheck, limit=a.limit):
             print(f"{row['status']:9} {row['agent']} {row['trace_id'][:8]} {row['summary']}")
         return 0
     if a.cmd == "report":
@@ -181,17 +188,20 @@ def main(argv: list[str] | None = None) -> int:
                             agent=getattr(a, "proxy_agent", "proxy"))
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         logging.info("LLM/MCP proxy listening on http://%s:%d", a.host, a.proxy_port)
-    if a.config:
-        cfg = load_config(a.config)
+    verify_config = getattr(a, "verify_config", None) or getattr(a, "config", None)
+    if verify_config:
+        cfg = load_config(verify_config)
+        interval_s = max(0.1, float(a.verify_every) * 60)
 
         def loop():
             while True:
                 try:
                     verify_runs(store, cfg)
-                except Exception:  # keep serving even if an adapter breaks
+                except Exception:  # keep serving / ingesting even if an adapter breaks
                     logging.exception("verify failed")
-                time.sleep(a.verify_every)
+                time.sleep(interval_s)
         threading.Thread(target=loop, daemon=True).start()
+        logging.info("periodic verify every %g min from %s", a.verify_every, verify_config)
     logging.info("RunActuals listening on http://%s:%d (OTLP at /v1/traces)", a.host, a.port)
     try:
         srv.serve_forever()
