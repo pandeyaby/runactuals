@@ -21,6 +21,7 @@ import http.client
 import json
 import logging
 import re
+import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -106,6 +107,71 @@ def request_text_chars(req: dict) -> int:
     elif isinstance(inp, list):
         n += sum(len(x) for x in inp if isinstance(x, str))
     return n
+
+
+def embedding_contents(req: dict) -> list[dict]:
+    """Content objects from an embedContent / batchEmbedContents request body."""
+    out: list[dict] = []
+    content = req.get("content")
+    if isinstance(content, dict):
+        out.append(content)
+    for r in req.get("requests") or []:
+        if isinstance(r, dict) and isinstance(r.get("content"), dict):
+            out.append(r["content"])
+    return out
+
+
+def gemini_count_tokens_path(path: str) -> str | None:
+    """Map an embedContent / batchEmbedContents path to models.countTokens."""
+    path_only, _, query = path.partition("?")
+    if ":" not in path_only:
+        return None
+    base, _, action = path_only.rpartition(":")
+    if action.lower() not in ("embedcontent", "batchembedcontents"):
+        return None
+    out = f"{base}:countTokens"
+    return out + (f"?{query}" if query else "")
+
+
+def parse_total_tokens(payloads: list[dict]) -> int | None:
+    total = 0
+    found = False
+    for p in payloads:
+        t = p.get("totalTokens")
+        if t is None:
+            t = p.get("total_tokens")
+        if t is not None:
+            total += int(t)
+            found = True
+    return total if found else None
+
+
+def measure_gemini_embedding_tokens(origin: str, path: str, headers: dict[str, str],
+                                    request_body: bytes, timeout: float) -> int | None:
+    """Ask Gemini ``models.countTokens`` for embedding input tokens.
+
+    Forwards the same client API key (query ``key`` / ``x-goog-api-key`` / Authorization)
+    and never logs it. Returns ``totalTokens`` or ``None`` if measurement fails.
+    ``countTokens`` is free (Billing FAQ ``GetTokens``) and supports embedding models
+    such as ``gemini-embedding-001`` on the Gemini Developer API.
+    """
+    ct_path = gemini_count_tokens_path(path)
+    req = _json(request_body) or {}
+    contents = embedding_contents(req)
+    if not ct_path or not contents:
+        return None
+    body = json.dumps({"contents": contents}).encode()
+    try:
+        status, resp_headers, resp_body = call_upstream(
+            "POST", origin, ct_path, headers, body, timeout)
+    except ProxyError:
+        return None
+    if not (200 <= status < 300):
+        return None
+    decoded = decode_body(resp_body, resp_headers)
+    if decoded is None:
+        return None
+    return parse_total_tokens(_iter_json_dicts(decoded))
 
 
 def _json(body: bytes | str | None) -> dict | None:
@@ -316,7 +382,8 @@ def call_upstream(method: str, origin: str, path: str, headers: dict[str, str],
 def build_spans(provider: str, method: str, path: str, request_headers: dict[str, str],
                 request_body: bytes, status: int, response_headers: dict[str, str],
                 response_body: bytes, start_ns: int, end_ns: int,
-                default_agent: str, resource: dict | None = None) -> list[dict]:
+                default_agent: str, resource: dict | None = None,
+                embedding_tokens: int | None = None) -> list[dict]:
     req = _json(request_body) or {}
     decoded = decode_body(response_body, response_headers)
     payloads = _iter_json_dicts(decoded) if decoded is not None else []
@@ -326,14 +393,21 @@ def build_spans(provider: str, method: str, path: str, request_headers: dict[str
         model = model.split("/", 1)[-1]
     operation = operation_for(path)
     error = None if 200 <= status < 400 else f"HTTP {status}"
+    usage_source: str | None = None
     estimated = False
-    if (not inp and not out and not error and operation == "embeddings"
-            and decoded is not None and payloads):
-        # Gemini embedContent / batchEmbedContents return no usageMetadata. Estimate input
-        # tokens at 4 chars/token and say so, rather than recording the call as free.
-        chars = request_text_chars(req)
-        if chars:
-            inp, estimated = max(1, round(chars / 4)), True
+    if operation == "embeddings" and not error:
+        if inp or out:
+            # Provider returned usageMetadata / usage (rare for Gemini embeddings).
+            usage_source = c.USAGE_MEASURED
+        elif embedding_tokens is not None and embedding_tokens >= 0:
+            # Measured via a post-response models.countTokens call.
+            inp, usage_source = int(embedding_tokens), c.USAGE_MEASURED
+        elif decoded is not None and payloads:
+            # Fallback: estimate at 4 chars/token rather than recording the call as free.
+            chars = request_text_chars(req)
+            if chars:
+                inp, estimated = max(1, round(chars / 4)), True
+                usage_source = c.USAGE_ESTIMATED
     usd = cost_usd(model, inp, out)
     if usd == 0 and not inp and not out:
         usd = None  # no usage seen: unknown, not free
@@ -357,8 +431,10 @@ def build_spans(provider: str, method: str, path: str, request_headers: dict[str
         attrs[c.GEN_AI_INPUT_TOKENS] = inp
     if out:
         attrs[c.GEN_AI_OUTPUT_TOKENS] = out
+    if usage_source:
+        attrs[c.RA_USAGE_SOURCE] = usage_source
     if estimated:
-        attrs["runactuals.usage.estimated"] = "chars/4"
+        attrs[c.RA_USAGE_ESTIMATED] = "chars/4"
     if decoded is None:
         attrs["runactuals.usage.undecodable_encoding"] = True
     if usd is not None:
@@ -457,6 +533,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return self._send(200, b"", extra={"Allow": "GET"})
         return self._proxy("OPTIONS")
 
+    def _needs_embedding_measure(self, provider: str, path: str, status: int,
+                                 resp_headers: dict[str, str], resp_body: bytes) -> bool:
+        """True when a Gemini embedding response has no usage and we should call countTokens."""
+        if provider != "gemini" or not (200 <= status < 400):
+            return False
+        if operation_for(path) != "embeddings":
+            return False
+        decoded = decode_body(resp_body, resp_headers)
+        if decoded is None:
+            return False
+        payloads = _iter_json_dicts(decoded)
+        if not payloads:
+            return False
+        first = payloads[0]
+        if isinstance(first.get("error"), dict):
+            return False
+        inp, out, _, _ = extract_usage(payloads)
+        return not inp and not out
+
     def _proxy(self, method: str) -> None:
         body = self._read_body()
         if body is None:
@@ -478,6 +573,30 @@ class ProxyHandler(BaseHTTPRequestHandler):
             status, resp_headers, resp_body = exc.status, {"Content-Type": "application/json"}, (
                 json.dumps({"error": exc.message}).encode())
         end_ns = self.server.clock()
+        ctype = next((v for k, v in resp_headers.items() if k.lower() == "content-type"),
+                     "application/json")
+        extra = {}
+        for k, v in resp_headers.items():
+            if k.lower() in HOP_BY_HOP or k.lower() in {"content-type", "content-length", "connection"}:
+                continue
+            extra[k] = v
+
+        # For Gemini embeddings without usage: start countTokens, respond to the client,
+        # then finish measuring and record. countTokens never sits on the client path.
+        # Other calls keep record-then-respond so spans are durable before the handler ends.
+        measured: list[int | None] = [None]
+        measure_thread = None
+        needs_measure = self._needs_embedding_measure(
+            provider, up_path, status, resp_headers, resp_body)
+        if needs_measure:
+            def _measure(origin=origin, up_path=up_path, headers=headers, body=body):
+                measured[0] = measure_gemini_embedding_tokens(
+                    origin, up_path, headers, body, self.server.timeout)
+            measure_thread = threading.Thread(target=_measure, daemon=True)
+            measure_thread.start()
+            self._send(status, resp_body, ctype, extra)
+            measure_thread.join(timeout=self.server.timeout)
+
         try:
             if provider == "mcp":
                 spans = record_mcp_http(
@@ -487,18 +606,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             else:
                 spans = build_spans(
                     provider, method, up_path, headers, body, status, resp_headers, resp_body,
-                    start_ns, end_ns, self.server.agent)
+                    start_ns, end_ns, self.server.agent, embedding_tokens=measured[0])
             self.server.writer.write(spans)
         except Exception:
             log.exception("failed to record %s %s", method, redact_path_and_query(self.path))
-        ctype = next((v for k, v in resp_headers.items() if k.lower() == "content-type"),
-                     "application/json")
-        extra = {}
-        for k, v in resp_headers.items():
-            if k.lower() in HOP_BY_HOP or k.lower() in {"content-type", "content-length", "connection"}:
-                continue
-            extra[k] = v
-        self._send(status, resp_body, ctype, extra)
+
+        if not needs_measure:
+            self._send(status, resp_body, ctype, extra)
 
 
 def serve_proxy(writer: SpanWriter, host: str = "127.0.0.1", port: int = 8787,

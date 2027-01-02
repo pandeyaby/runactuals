@@ -113,10 +113,13 @@ $0.33) sits far above the naive cost per claimed success (**$0.003766**, about
 $0.0038). Most runs are `succeeded` / `unverified` because no evidence adapter was
 configured on this recorder for those agents.
 
-Embedding tokens are estimated at **4 characters per token** because Gemini returns no
-embedding usage, so the **total cost is partly estimated**. Chat tokens come from
-Gemini `usageMetadata`. A full-page capture of the same dashboard is at
-[`docs/img/live-dashboard-full.png`](docs/img/live-dashboard-full.png).
+Gemini embedding responses carry no usage metadata. The proxy measures embedding
+input tokens with the free `models.countTokens` call (after responding, so it does
+not add latency), and falls back to a **4 characters per token** estimate only when
+measurement fails. Spans are marked `runactuals.usage.source = measured|estimated`;
+reports and the dashboard label embedding cost as measured, estimated, or mixed.
+Chat tokens come from Gemini `usageMetadata`. A full-page capture of the same
+dashboard is at [`docs/img/live-dashboard-full.png`](docs/img/live-dashboard-full.png).
 
 ## How RunActuals differs
 
@@ -341,10 +344,16 @@ Usage details that matter on real traffic:
   (gzip, deflate), so brotli/zstd are dropped from `Accept-Encoding`.
 - Gemini thinking tokens (`thoughtsTokenCount`) are counted as output, since
   they're billed as output.
-- Gemini `embedContent` / `batchEmbedContents` responses carry no usage. Those
-  spans get an input-token estimate of 4 characters per token, marked
-  `runactuals.usage.estimated = "chars/4"`, instead of being recorded as free.
-  On real lesson text this ran 5–10% above Gemini's own `countTokens`.
+- Gemini `embedContent` / `batchEmbedContents` responses carry no usage. The
+  proxy calls `models.countTokens` on the same embedding model (free GetTokens;
+  supports `gemini-embedding-001` and other embed models on the Developer API)
+  after the client response, using the client's API key without storing it.
+  Spans are marked `runactuals.usage.source = "measured"` and cost uses that
+  count. If counting fails, input tokens fall back to 4 characters per token
+  with `runactuals.usage.source = "estimated"` and
+  `runactuals.usage.estimated = "chars/4"`.
+- Reports, the dashboard, and `/api/report` expose `embedding_cost_source` as
+  `measured`, `estimated`, or `mixed` when a run set includes embedding spans.
 - A call with no usage at all gets `runactuals.cost.no_usage`, not $0.
 
 ### Cost claims
@@ -405,7 +414,8 @@ RA_TRACEPARENT=00-<trace>-<span>-01 RA_AGENT=guide-eval \
 ```
 
 Measured on real Why Next? traffic (Nov 29, 2026): recorded chat tokens and cost
-matched Gemini's own `usageMetadata` exactly. See
+matched Gemini's own `usageMetadata` exactly. Embedding calls now prefer the same
+provider `countTokens` numbers (with chars/4 only as fallback). See
 [`examples/why-next-proxy/RESULTS.md`](examples/why-next-proxy/RESULTS.md).
 
 ## API

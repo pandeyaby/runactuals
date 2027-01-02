@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -22,6 +23,18 @@ from runactuals.store import Store
 FAKE_OPENAI_KEY = "sk-test-aaaaaaaaaaaaaaaa"
 FAKE_ANT_KEY = "sk-ant-bbbbbbbbbbbbbbbb"
 FAKE_GEMINI_KEY = "AIzaSyFakeTestKeyAAAAAAAAAAAaa"
+
+
+def wait_spans(store: Store, pred, timeout: float = 2.0):
+    """Proxy responds before recording; wait briefly for matching spans."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        spans = store.spans()
+        try:
+            return next(s for s in spans if pred(s))
+        except StopIteration:
+            time.sleep(0.01)
+    raise AssertionError("timed out waiting for recorded spans")
 
 
 class FakeAPI(ThreadingHTTPServer):
@@ -58,11 +71,19 @@ class FakeAPI(ThreadingHTTPServer):
                 "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "hello"}]}}],
                 "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 3, "totalTokenCount": 5},
             }).encode()
-        if "embedContent" in path or path.startswith("/v1/embeddings"):
+        if "countTokens" in path:
+            return 200, {"Content-Type": "application/json"}, json.dumps({
+                "totalTokens": 7,
+            }).encode()
+        if "embedContent" in path or "batchEmbedContents" in path or path.startswith("/v1/embeddings"):
+            # Mirror real Gemini embeddings: no usageMetadata on the embed response.
+            if path.startswith("/v1/embeddings"):
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "data": [{"embedding": [0.1, 0.2]}],
+                    "usage": {"prompt_tokens": 4, "total_tokens": 4},
+                }).encode()
             return 200, {"Content-Type": "application/json"}, json.dumps({
                 "embedding": {"values": [0.1, 0.2]},
-                "usageMetadata": {"promptTokenCount": 4, "totalTokenCount": 4},
-                "usage": {"prompt_tokens": 4, "total_tokens": 4},
             }).encode()
         return 404, {"Content-Type": "application/json"}, b'{"error":"not mocked"}'
 
@@ -215,9 +236,119 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(gem["attributes"][c.GEN_AI_OUTPUT_TOKENS], 3)
         self.assertEqual(gem["attributes"][c.RA_COST_USD], cost_usd("gemini-2.0-flash", 2, 3))
         self.assertIn(f"key={REDACTED}", gem["attributes"]["url.path"])
-        emb = by_model["text-embedding-004"]
+        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_REQUEST_MODEL) == "text-embedding-004")
         self.assertEqual(emb["attributes"][c.GEN_AI_OPERATION], "embeddings")
-        self.assertEqual(emb["attributes"][c.GEN_AI_INPUT_TOKENS], 4)
+        # Measured via free models.countTokens (embed response has no usageMetadata).
+        self.assertEqual(emb["attributes"][c.GEN_AI_INPUT_TOKENS], 7)
+        self.assertEqual(emb["attributes"][c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
+        self.assertEqual(emb["attributes"][c.RA_COST_USD], cost_usd("text-embedding-004", 7, 0))
+        count_calls = [r for r in self.h.fake.requests if "countTokens" in r[1]]
+        self.assertEqual(len(count_calls), 1)
+        self.assertIn(FAKE_GEMINI_KEY, count_calls[0][1])  # key forwarded on countTokens
+        stored = json.dumps(self.h.store.spans())
+        self.assertNotIn(FAKE_GEMINI_KEY, stored)
+
+    def test_gemini_embed_count_tokens_failure_falls_back_to_estimate(self):
+        def handler(method, path, headers, body):
+            if "countTokens" in path:
+                return 500, {"Content-Type": "application/json"}, b'{"error":"boom"}'
+            if "embedContent" in path:
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "embedding": {"values": [0.1]},
+                }).encode()
+            return 404, {"Content-Type": "application/json"}, b'{"error":"not mocked"}'
+        self.h.fake.handler = handler
+        text = "a" * 40
+        st, _, body = self.h.request(
+            f"/gemini/v1beta/models/gemini-embedding-001:embedContent?key={FAKE_GEMINI_KEY}",
+            {"content": {"parts": [{"text": text}]}},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["embedding"]["values"], [0.1])
+        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        a = emb["attributes"]
+        self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 10)  # chars/4
+        self.assertEqual(a[c.RA_USAGE_SOURCE], c.USAGE_ESTIMATED)
+        self.assertEqual(a[c.RA_USAGE_ESTIMATED], "chars/4")
+        self.assertAlmostEqual(a[c.RA_COST_USD], cost_usd("gemini-embedding-001", 10, 0))
+        stored = json.dumps(self.h.store.spans())
+        self.assertNotIn(FAKE_GEMINI_KEY, stored)
+
+    def test_batch_embed_measures_via_count_tokens(self):
+        def handler(method, path, headers, body):
+            if "countTokens" in path:
+                req = json.loads(body.decode())
+                self.assertEqual(len(req["contents"]), 2)
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "totalTokens": 42,
+                }).encode()
+            if "batchEmbedContents" in path:
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "embeddings": [{"values": [0.1]}, {"values": [0.2]}],
+                }).encode()
+            return 404, {"Content-Type": "application/json"}, b'{"error":"not mocked"}'
+        self.h.fake.handler = handler
+        st, _, _ = self.h.request(
+            "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents",
+            {"requests": [
+                {"model": "models/gemini-embedding-001", "content": {"parts": [{"text": "one"}]}},
+                {"model": "models/gemini-embedding-001", "content": {"parts": [{"text": "two"}]}},
+            ]},
+            headers={"x-goog-api-key": FAKE_GEMINI_KEY},
+        )
+        self.assertEqual(st, 200)
+        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        a = emb["attributes"]
+        self.assertEqual(a[c.GEN_AI_INPUT_TOKENS], 42)
+        self.assertEqual(a[c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
+        count_calls = [r for r in self.h.fake.requests if "countTokens" in r[1]]
+        self.assertEqual(len(count_calls), 1)
+        forwarded = {k.lower(): v for k, v in count_calls[0][2].items()}
+        self.assertEqual(forwarded.get("x-goog-api-key"), FAKE_GEMINI_KEY)
+        self.assertNotIn(FAKE_GEMINI_KEY, json.dumps(self.h.store.spans()))
+
+    def test_count_tokens_does_not_delay_client_response(self):
+        client_done = threading.Event()
+        count_entered = threading.Event()
+        client_finished_first = threading.Event()
+
+        def handler(method, path, headers, body):
+            if "countTokens" in path:
+                count_entered.set()
+                if client_done.wait(2.0):
+                    client_finished_first.set()
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "totalTokens": 3,
+                }).encode()
+            if "embedContent" in path:
+                return 200, {"Content-Type": "application/json"}, json.dumps({
+                    "embedding": {"values": [0.5]},
+                }).encode()
+            return 404, {"Content-Type": "application/json"}, b'{"error":"not mocked"}'
+        self.h.fake.handler = handler
+        result: dict = {}
+
+        def client():
+            st, _, body = self.h.request(
+                "/gemini/v1beta/models/gemini-embedding-001:embedContent",
+                {"content": {"parts": [{"text": "latency"}]}},
+                headers={"x-goog-api-key": FAKE_GEMINI_KEY},
+            )
+            result["status"] = st
+            result["body"] = body
+            client_done.set()
+
+        t = threading.Thread(target=client)
+        t.start()
+        self.assertTrue(count_entered.wait(2.0), "countTokens was not called")
+        t.join(5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result.get("status"), 200)
+        self.assertTrue(client_finished_first.is_set(),
+                        "client response was delayed until countTokens finished")
+        emb = wait_spans(self.h.store, lambda s: s["attributes"].get(c.GEN_AI_OPERATION) == "embeddings")
+        self.assertEqual(emb["attributes"][c.GEN_AI_INPUT_TOKENS], 3)
+        self.assertEqual(emb["attributes"][c.RA_USAGE_SOURCE], c.USAGE_MEASURED)
 
     def test_traceparent_attaches_without_new_root(self):
         trace = "ab" * 16

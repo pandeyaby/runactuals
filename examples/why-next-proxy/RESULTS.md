@@ -25,8 +25,14 @@ usage; `gemini-3.1-flash-lite` wasn't in the price table; embedding responses ha
 | workload | calls | recorded tokens | recorded cost | provider tokens | provider cost | script / agent estimate |
 |---|---|---|---|---|---|---|
 | Live Guide eval, 27 cases: chat `gemini-3.1-flash-lite` | 27 | 20,775 in / 1,693 out | $0.0077333 | 20,775 in / 1,693 out | $0.0077333 | none printed by the script; the lesson builder usually reports "~1–2¢" |
-| Live Guide eval: query embeddings `gemini-embedding-001` | 27 | 295 (chars/4, estimated) | $0.0000443 | 269 | $0.0000404 | — |
-| Vector build, 1 lesson + 1 query: `batchEmbedContents` | 2 | 1,158 (chars/4, estimated) | $0.0001737 | 1,100 | $0.0001650 | script: ~1,159 tokens, "~$0.0002" |
+| Live Guide eval: query embeddings `gemini-embedding-001` | 27 | 295 (chars/4, estimated)* | $0.0000443 | 269 | $0.0000404 | — |
+| Vector build, 1 lesson + 1 query: `batchEmbedContents` | 2 | 1,158 (chars/4, estimated)* | $0.0001737 | 1,100 | $0.0001650 | script: ~1,159 tokens, "~$0.0002" |
+
+\* Recorded under the older chars/4 path before the proxy measured embeddings via
+`countTokens`. Current proxy behavior marks those spans `runactuals.usage.source =
+measured` when `countTokens` succeeds (cost uses the measured count) and
+`estimated` only on measurement failure; reports label embedding cost measured /
+estimated / mixed to match.
 
 Chat usage matched the provider exactly. Embedding estimates ran +9.7% and +5.3% over
 `countTokens`. The lesson builder's usual 1–2¢ estimate for the live eval is about 2x the

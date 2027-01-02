@@ -70,6 +70,51 @@ class CostSummary:
     cost_per_claimed_success: float | None
     cost_per_verified_outcome: float | None
     unverified_usd: float  # spend on runs with no verified outcome
+    # How embedding input tokens were obtained across embedding spans in these runs:
+    # "measured" | "estimated" | "mixed" | None (no embedding usage recorded).
+    embedding_cost_source: str | None = None
+
+
+def embedding_span_source(attrs: dict) -> str | None:
+    """Return measured/estimated for one embeddings span, or None if it has no usage."""
+    if attrs.get(c.GEN_AI_OPERATION) != "embeddings":
+        return None
+    src = attrs.get(c.RA_USAGE_SOURCE)
+    if src in (c.USAGE_MEASURED, c.USAGE_ESTIMATED):
+        return str(src)
+    if attrs.get(c.RA_USAGE_ESTIMATED):
+        return c.USAGE_ESTIMATED
+    if attrs.get(c.GEN_AI_INPUT_TOKENS) or attrs.get(c.RA_COST_USD) is not None:
+        return c.USAGE_MEASURED
+    return None
+
+
+def embedding_cost_source(runs: list[Run]) -> str | None:
+    """Aggregate embedding usage sources: measured, estimated, mixed, or None."""
+    sources: set[str] = set()
+    for r in runs:
+        for s in r.spans:
+            src = embedding_span_source(s.get("attributes") or {})
+            if src:
+                sources.add(src)
+    if not sources:
+        return None
+    if sources == {c.USAGE_MEASURED}:
+        return c.USAGE_MEASURED
+    if sources == {c.USAGE_ESTIMATED}:
+        return c.USAGE_ESTIMATED
+    return "mixed"
+
+
+def embedding_cost_label(source: str | None) -> str | None:
+    """Human label for reports/dashboard, including mixed measured+estimated cases."""
+    if source == c.USAGE_MEASURED:
+        return "embedding cost measured"
+    if source == c.USAGE_ESTIMATED:
+        return "embedding cost estimated"
+    if source == "mixed":
+        return "embedding cost mixed (measured + estimated)"
+    return None
 
 
 def cost_summary(runs: list[Run], outcomes: dict[str, Outcome]) -> CostSummary:
@@ -89,7 +134,8 @@ def cost_summary(runs: list[Run], outcomes: dict[str, Outcome]) -> CostSummary:
         verified_outcomes=verified,
         cost_per_claimed_success=round(total / claimed, 6) if claimed else None,
         cost_per_verified_outcome=round(total / verified, 6) if verified else None,
-        unverified_usd=round(total - verified_usd, 6))
+        unverified_usd=round(total - verified_usd, 6),
+        embedding_cost_source=embedding_cost_source(runs))
 
 
 COST_CLAIM_KIND = "cost"
